@@ -13,24 +13,13 @@ const frontendDir = path.join(root, 'frontend')
 const distDir = path.join(frontendDir, 'dist')
 const viteCacheDir = path.join(frontendDir, 'node_modules', '.vite')
 
-function removeDir(dir) {
-  if (!fs.existsSync(dir)) return
-  fs.readdirSync(dir).forEach((file) => {
-    const curPath = path.join(dir, file)
-    const stat = fs.lstatSync(curPath)
-    if (stat.isDirectory()) removeDir(curPath)
-    else try { fs.unlinkSync(curPath) } catch (_) {}
-  })
-  try { fs.rmdirSync(dir) } catch (_) {}
-}
-
 if (fs.existsSync(distDir)) {
   console.log('清理:', distDir)
-  removeDir(distDir)
+  fs.rmSync(distDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
 }
 if (fs.existsSync(viteCacheDir)) {
   console.log('清理 Vite 缓存:', viteCacheDir)
-  removeDir(viteCacheDir)
+  fs.rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
 }
 
 const buildId = Date.now().toString()

@@ -3,7 +3,6 @@ import { FormulaInfo, FlowState } from '../types'
 import {
   APP_ORG_NAME_EN,
   APP_TAGLINE_SIDEBAR_EN,
-  APP_TAGLINE_SIDEBAR_ZH,
   APP_TAGLINE_SIDEBAR_ZH_LINE1,
   APP_TAGLINE_SIDEBAR_ZH_LINE2,
   APP_TITLE_SIDEBAR_EN,
@@ -39,7 +38,6 @@ export default function Sidebar({
     () => ({
       zh: {
         appTitle: APP_TITLE_SIDEBAR_ZH,
-        appSubtitle: APP_TAGLINE_SIDEBAR_ZH,
         flowRegimeDiscrimination: '浆体管道流态判断公式',
         criticalVelocity: '临界流速计算',
         frictionLossParent: '摩阻损失计算',

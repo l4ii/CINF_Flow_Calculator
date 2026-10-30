@@ -5,6 +5,23 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _finite_number(
+    parameters: Dict[str, Any],
+    key: str,
+    default: Optional[float] = None,
+    *,
+    invalid_uses_default: bool = True,
+) -> Optional[float]:
+    x = parameters.get(key)
+    if x is None or isinstance(x, bool):
+        return default
+    try:
+        value = float(x)
+        return value if math.isfinite(value) else None
+    except (TypeError, ValueError):
+        return default if invalid_uses_default else None
+
+
 def _fanning_f_l(Re_B: float, epsilon_m: float, D_m: float) -> float:
     """刘德忠 Fanning 摩阻系数 f_L（式 4-6）；层流取 Fanning f = 16/Re_B。"""
     if Re_B <= 0:
@@ -81,21 +98,9 @@ def classify_cca_flow_regime(C_over_CA: float, CC_d95: float) -> Tuple[str, bool
 def calculate_pseudo_cca_step_rho_mixture(parameters: Dict[str, Any]) -> Dict[str, Any]:
     """手册式 4-8：ρ₁（界面键名 rho_l / rho_1）= ρ_g·C_{1V}+(1−C_{1V})·ρ_s"""
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            v = float(x)
-            return v if math.isfinite(v) else None
-        except (TypeError, ValueError):
-            return default
-
-    rho_g = _num("rho_g")
-    rho_s = _num("rho_s")
-    c1v = _num("C1v") or _num("C_lv") or _num("Clv")
+    rho_g = _finite_number(parameters, "rho_g")
+    rho_s = _finite_number(parameters, "rho_s")
+    c1v = _finite_number(parameters, "C1v") or _finite_number(parameters, "C_lv") or _finite_number(parameters, "Clv")
     if None in (rho_g, rho_s, c1v):
         raise ValueError("式 4-8：请填写 ρ_g、ρ_s 与档内体积浓度 C_{1V}")
     if rho_g <= rho_s:
@@ -114,22 +119,10 @@ def calculate_pseudo_cca_step_rho_mixture(parameters: Dict[str, Any]) -> Dict[st
 def calculate_pseudo_cca_step_Re_B(parameters: Dict[str, Any]) -> Dict[str, Any]:
     """宾汉姆雷诺数 Re_B = v D ρ₁ / η（η 为混合物动力粘度，手册式 4-7 形式）"""
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            v = float(x)
-            return v if math.isfinite(v) else None
-        except (TypeError, ValueError):
-            return default
-
-    v = _num("v")
-    D = _num("D") or _num("D_n")
-    eta = _num("eta") or _num("eta_1")
-    rho_1 = _num("rho_1") or _num("rho_l")
+    v = _finite_number(parameters, "v")
+    D = _finite_number(parameters, "D") or _finite_number(parameters, "D_n")
+    eta = _finite_number(parameters, "eta") or _finite_number(parameters, "eta_1")
+    rho_1 = _finite_number(parameters, "rho_1") or _finite_number(parameters, "rho_l")
     if None in (v, D, eta, rho_1):
         raise ValueError("请填写 v、D、浆体密度 ρ₁ 以及混合物动力粘度 η（Pa·s）")
     if eta <= 0:
@@ -147,21 +140,9 @@ def calculate_pseudo_cca_step_Re_B(parameters: Dict[str, Any]) -> Dict[str, Any]
 def calculate_pseudo_cca_step_fanning_f_L(parameters: Dict[str, Any]) -> Dict[str, Any]:
     """手册式 4-6：Fanning f_L（湍流 Swamee–Jain/Colebrook 近似；层流取 16/Re）"""
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            v = float(x)
-            return v if math.isfinite(v) else None
-        except (TypeError, ValueError):
-            return default
-
-    Re_B = _num("Re_B")
-    D = _num("D") or _num("D_n")
-    epsilon_mm = _num("epsilon") if parameters.get("epsilon") is not None else _num("epsilon_mm")
+    Re_B = _finite_number(parameters, "Re_B")
+    D = _finite_number(parameters, "D") or _finite_number(parameters, "D_n")
+    epsilon_mm = _finite_number(parameters, "epsilon") if parameters.get("epsilon") is not None else _finite_number(parameters, "epsilon_mm")
     if None in (Re_B, D):
         raise ValueError("式 4-6：请填写 Re_B 与管内径 D")
     if epsilon_mm is None:
@@ -182,20 +163,8 @@ def calculate_pseudo_cca_step_fanning_f_L(parameters: Dict[str, Any]) -> Dict[st
 def calculate_pseudo_cca_step_friction_velocity_u(parameters: Dict[str, Any]) -> Dict[str, Any]:
     """手册式 4-5：U = v √(f_L/2)"""
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            val = float(x)
-            return val if math.isfinite(val) else None
-        except (TypeError, ValueError):
-            return default
-
-    v = _num("v")
-    f_L = _num("f_L")
+    v = _finite_number(parameters, "v")
+    f_L = _finite_number(parameters, "f_L")
     if None in (v, f_L):
         raise ValueError("式 4-5：请填写 v 与 Fanning f_L（上一步）")
     if float(f_L) <= 0:
@@ -211,28 +180,16 @@ def calculate_pseudo_cca_step_friction_velocity_u(parameters: Dict[str, Any]) ->
 def calculate_pseudo_cca_step_ratio_i(parameters: Dict[str, Any]) -> Dict[str, Any]:
     """手册式 4-4：单粒径档 (C/C_A)_i"""
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            val = float(x)
-            return val if math.isfinite(val) else None
-        except (TypeError, ValueError):
-            return default
-
     omega_i = (
-        _num("omega_i")
-        if parameters.get("omega_i") is not None else _num("omega")
+        _finite_number(parameters, "omega_i")
+        if parameters.get("omega_i") is not None else _finite_number(parameters, "omega")
     )
     U = (
-        _num("U")
-        if parameters.get("U") is not None else _num("friction_velocity_U")
+        _finite_number(parameters, "U")
+        if parameters.get("U") is not None else _finite_number(parameters, "friction_velocity_U")
     )
-    K = _num("K_karman", 0.36)
-    beta = _num("beta_ismail", 1.0)
+    K = _finite_number(parameters, "K_karman", 0.36)
+    beta = _finite_number(parameters, "beta_ismail", 1.0)
     if omega_i is None:
         raise ValueError("式 4-4：请填写档内沉降速度 ωᵢ（或键名 ω_i）")
     if omega_i < 0:
@@ -308,29 +265,17 @@ def calculate_pseudo_homogeneous_flow_judgment(parameters: Dict[str, Any]) -> Di
       - particle_fractions: [{ "d": m, "delta_P": 小数, "omega": m/s 可选 }, ...]
     """
 
-    def _num(key: str, default: Optional[float] = None) -> Optional[float]:
-        x = parameters.get(key)
-        if x is None:
-            return default
-        if isinstance(x, bool):
-            return default
-        try:
-            v = float(x)
-            return v if math.isfinite(v) else None
-        except (TypeError, ValueError):
-            return None
-
-    v = _num("v")
-    D = _num("D")
-    epsilon_mm = _num("epsilon")
-    rho_g = _num("rho_g")
-    rho_s = _num("rho_s")
-    Cv = _num("Cv")
-    eta = _num("eta")
-    K = _num("K_karman", 0.36)
-    beta = _num("beta_ismail", 1.0)
-    g = _num("g", 9.81)
-    mu_fluid = _num("mu_fluid", 1e-3)
+    v = _finite_number(parameters, "v", invalid_uses_default=False)
+    D = _finite_number(parameters, "D", invalid_uses_default=False)
+    epsilon_mm = _finite_number(parameters, "epsilon", invalid_uses_default=False)
+    rho_g = _finite_number(parameters, "rho_g", invalid_uses_default=False)
+    rho_s = _finite_number(parameters, "rho_s", invalid_uses_default=False)
+    Cv = _finite_number(parameters, "Cv", invalid_uses_default=False)
+    eta = _finite_number(parameters, "eta", invalid_uses_default=False)
+    K = _finite_number(parameters, "K_karman", 0.36, invalid_uses_default=False)
+    beta = _finite_number(parameters, "beta_ismail", 1.0, invalid_uses_default=False)
+    g = _finite_number(parameters, "g", 9.81, invalid_uses_default=False)
+    mu_fluid = _finite_number(parameters, "mu_fluid", 1e-3, invalid_uses_default=False)
 
     if None in (v, D, epsilon_mm, rho_g, rho_s, Cv, eta) or K is None or beta is None:
         raise ValueError("须填写：设计流速 v、管径 D、粗糙度 ε(mm)、ρ_g、ρ_s、体积浓度 C_V、混合物动力粘度 η")

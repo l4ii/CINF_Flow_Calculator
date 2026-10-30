@@ -26,8 +26,6 @@ export const APP_TAGLINE_ZH =
 /** 左侧侧栏副文案（短版）拆行：第二行在侧栏内右对齐 */
 export const APP_TAGLINE_SIDEBAR_ZH_LINE1 = '基于行业标准与设计规范的'
 export const APP_TAGLINE_SIDEBAR_ZH_LINE2 = '浆体管道计算软件'
-/** 合并字符串（导出、搜索等仍可用整句） */
-export const APP_TAGLINE_SIDEBAR_ZH = `${APP_TAGLINE_SIDEBAR_ZH_LINE1}\n${APP_TAGLINE_SIDEBAR_ZH_LINE2}`
 
 /** 英文侧栏副文案（短版） */
 export const APP_TAGLINE_SIDEBAR_EN =
