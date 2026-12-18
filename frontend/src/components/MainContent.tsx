@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef, useMemo, useCallback, type ChangeEvent, type CSSProperties, type ReactNode } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, type ChangeEvent, type ReactNode } from 'react';
 import type { FormulaInfo, CalculationResult, Parameter } from '../types';
 import axios from 'axios';
 import { API_BASE_URL, API_TIMEOUT } from '../config/api';
 import { BlockMath, InlineMath } from 'react-katex';
 import { FormulaFrame, ParameterFrame, InputWithTrailingUnit, UnitBadge } from './calculationUiPrimitives.tsx';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ComposedChart, Area, LabelList } from 'recharts';
 import {
   downloadScientificHlChartPng,
   formatHydraulicHeadTick,
@@ -13,6 +13,11 @@ import {
 import { formatUpdateError } from '../utils/formatUpdateError'
 import { stripHtmlToPlain } from '../utils/stripHtmlToPlain'
 import { classifyLockedVcAnimation } from '../utils/criticalVelocityAnimation'
+import { PipeRegimeAnimation } from './flowRegime/PipeRegimeAnimation'
+import { AnchoredMenu } from './ui/AnchoredMenu'
+import { AssistDialog } from './ui/AssistDialog'
+import { CalcBusyLabel } from './ui/CalcBusyLabel'
+import { runWithPerceivedProgress, startPerceivedProgress, type ProgressSnapshot } from '../utils/perceivedProgress'
 import {
   APP_EXPORT_FILENAME_PREFIX,
   APP_NAME_EN,
@@ -208,7 +213,7 @@ function decimalParameterPlaceholder(
 }
 
 /** 临界流速公式中 $C_V$ 占位符：仅提示展开辅助计算（0～1、小数等见标签） */
-const CV_VOLUME_ASSIST_HINT = '点击输入框展开「体积浓度——辅助计算」'
+const CV_VOLUME_ASSIST_HINT = '可直接填写；需要换算时点右侧箭头'
 
 function cvParameterPlaceholder(): string {
   return CV_VOLUME_ASSIST_HINT
@@ -878,8 +883,10 @@ function ClearWaterChPresetMenu({
   useEffect(() => {
     if (!open) return
     const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
       const el = wrapRef.current
-      if (el && !el.contains(e.target as Node)) setOpen(false)
+      if (el && !el.contains(target)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -888,9 +895,6 @@ function ClearWaterChPresetMenu({
   const current = CLEAR_WATER_CH_MENU_ROWS.find((r) => r.key === presetKey) ?? CLEAR_WATER_CH_MENU_ROWS[3]
   const btnCls = `w-full text-left px-3 py-2.5 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 flex items-center justify-between gap-2 ${
     darkMode ? 'bg-gray-600 border-gray-500 text-gray-100' : 'bg-white border-gray-300 text-gray-900'
-  }`
-  const listCls = `absolute z-[200] mt-1 w-full max-h-72 overflow-auto rounded-lg border shadow-lg ${
-    darkMode ? 'bg-gray-700 border-gray-500' : 'bg-white border-gray-300'
   }`
   const itemCls = `w-full text-left px-3 py-2.5 flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b last:border-b-0 transition-colors ${
     darkMode
@@ -915,8 +919,13 @@ function ClearWaterChPresetMenu({
           {open ? '▲' : '▼'}
         </span>
       </button>
-      {open && (
-        <ul className={listCls} role="listbox">
+      <AnchoredMenu open={open} anchorRef={wrapRef}>
+        <ul
+          className={`max-h-72 overflow-auto rounded-lg border shadow-lg ${
+            darkMode ? 'bg-gray-700 border-gray-500' : 'bg-white border-gray-300'
+          }`}
+          role="listbox"
+        >
           {CLEAR_WATER_CH_MENU_ROWS.map((row) => (
             <li key={row.key} role="option" aria-selected={row.key === presetKey}>
               <button type="button" className={itemCls} onClick={() => { onPick(row.key); setOpen(false) }}>
@@ -926,7 +935,7 @@ function ClearWaterChPresetMenu({
             </li>
           ))}
         </ul>
-      )}
+      </AnchoredMenu>
     </div>
   )
 }
@@ -1128,8 +1137,10 @@ function CvVolumeConcentrationField({
   useEffect(() => {
     if (!open) return
     const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
       const el = wrapRef.current
-      if (el && !el.contains(e.target as Node)) setOpen(false)
+      if (el && !el.contains(target)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -1171,8 +1182,8 @@ function CvVolumeConcentrationField({
   const outOfUnitRange = Number.isFinite(cvPreview) && (cvPreview < 0 || cvPreview > 1)
 
   const [cvCommitted, setCvCommitted] = useState<number | null>(null)
-  const [cvCalcBarPct, setCvCalcBarPct] = useState(0)
   const [cvCalcBusy, setCvCalcBusy] = useState(false)
+  const [cvStage, setCvStage] = useState('')
 
   const shellBorder = darkMode ? 'border-gray-500' : 'border-gray-300'
   const shellBg = darkMode ? 'bg-gray-600' : 'bg-white'
@@ -1185,16 +1196,7 @@ function CvVolumeConcentrationField({
       ? `border-gray-500 text-gray-300 hover:bg-gray-500/40 ${open ? 'bg-gray-500/30' : ''}`
       : `border-gray-300 text-gray-500 hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}`
   }`
-  const panelCls = `absolute left-0 right-0 z-50 mt-1.5 rounded-xl border shadow-lg ${
-    isMassAssist
-      ? `max-h-[min(70vh,32rem)] overflow-y-auto overflow-x-hidden ${
-          darkMode ? 'border-gray-500 bg-gray-800 text-gray-100' : 'border-gray-200 bg-white text-gray-900'
-        }`
-      : `overflow-hidden ${darkMode ? 'border-gray-500 bg-gray-800 text-gray-100' : 'border-gray-200 bg-white text-gray-900'}`
-  }`
-  const panelInnerCls = darkMode ? 'border-gray-600' : 'border-gray-100'
   const assistFieldInputCls = 'text-sm py-2 rounded-none'
-  const hintMuted = darkMode ? 'text-gray-400' : 'text-gray-600'
   const hintStrong = darkMode ? 'text-gray-200' : 'text-gray-800'
 
   return (
@@ -1210,8 +1212,6 @@ function CvVolumeConcentrationField({
           value={inputValue}
           onChange={(e) => onInputChange(e.target.value)}
           onBlur={onInputBlur}
-          onClick={() => setOpen(true)}
-          onFocus={() => setOpen(true)}
           placeholder={placeholder}
           className={innerInputCls}
           aria-expanded={open}
@@ -1235,259 +1235,167 @@ function CvVolumeConcentrationField({
         </button>
       </div>
 
-      {open && (
-        <div
-          id="cv-ratio-panel"
-          className={panelCls}
-          role="region"
-          aria-labelledby="cv-volume-concentration-input"
-        >
-          {isMassAssist ? (
-            <header className={`flex min-h-[2.75rem] flex-col justify-center gap-2 border-b px-3 py-2.5 ${panelInnerCls}`}>
-              <div className={`text-xs font-semibold leading-snug tracking-wide ${hintStrong}`}>
-                体积浓度——辅助计算（<InlineMath math="C_V" />）
-              </div>
-              <div className={`space-y-2 overflow-x-auto text-[11px] ${darkMode ? 'text-gray-200' : 'text-gray-800'}`}>
-                <FormulaFrame darkMode={darkMode} compact className="mb-0">
-                  <BlockMath math="C_V = \dfrac{C_W \rho_s}{\rho_g - \rho_g C_W + \rho_s C_W}" />
-                </FormulaFrame>
-              </div>
-              <p className={`whitespace-nowrap overflow-x-auto text-[10px] leading-snug ${hintMuted}`}>
-                <InlineMath math="C_V" />
-                ：体积浓度 · 无量纲（0～1）；
-              </p>
-            </header>
-          ) : (
-            <div className={`border-b px-3 py-2.5 ${panelInnerCls}`}>
-              <div className={`text-xs font-semibold tracking-wide ${hintStrong}`}>体积浓度——辅助计算（<InlineMath math="C_V" />）</div>
-              <p className={`mt-1 text-[11px] leading-relaxed ${hintMuted}`}>
-                本页 <InlineMath math="C_V" /> 为<strong className="font-medium">体积浓度（小数 0～1）</strong>
-                ，含义是<strong className="font-medium">固相所占体积</strong>与<strong className="font-medium">浆体混合物总体积</strong>
-                之比。若资料给出的是两个体积（或同一量纲下的计量），可用下式换算后再写入上方输入框。
-              </p>
-              <div className={`mt-2 overflow-x-auto text-sm ${darkMode ? 'text-gray-200' : 'text-gray-800'}`}>
-                <FormulaFrame darkMode={darkMode} compact className="mb-0">
-                  <BlockMath math="C_V = \dfrac{C}{C_A}" />
-                </FormulaFrame>
-              </div>
-            </div>
-          )}
-
-          <div className="space-y-3 px-3 py-3">
-            {isMassAssist ? (
-              <>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <AssistDialog
+        open={open}
+        onClose={() => setOpen(false)}
+        darkMode={darkMode}
+        titleId="cv-assist-title"
+        title={<>体积浓度——辅助计算（<InlineMath math="C_V" />）</>}
+      >
+        <div id="cv-ratio-panel" className="assist-sheet" role="region">
+          <div className={`assist-formula overflow-x-auto ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
+            <FormulaFrame darkMode={darkMode} compact className="mb-0">
+              <BlockMath
+                math={
+                  isMassAssist
+                    ? 'C_V = \\dfrac{C_W \\rho_s}{\\rho_g - \\rho_g C_W + \\rho_s C_W}'
+                    : 'C_V = \\dfrac{C}{C_A}'
+                }
+              />
+            </FormulaFrame>
+          </div>
+          <div className="assist-work">
+            <div className="assist-fields">
+              {isMassAssist ? (
+                <>
                   <div>
-                    <span className={`text-xs font-medium ${hintStrong}`}>
-                      <InlineMath math="C_W" />：浆体重量浓度 · 无量纲（0～1）
-                    </span>
+                    <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                      <InlineMath math="C_W" /> · 无量纲
+                    </div>
                     <InputWithTrailingUnit
                       darkMode={darkMode}
-                      className="mt-1 w-full"
                       inputClassName={assistFieldInputCls}
                       value={cwStr}
                       onChange={(e) => setCwStr(e.target.value)}
-                      placeholder="浆体重量浓度，如0.42"
+                      placeholder="如 0.42"
                       unit="无量纲"
                     />
                   </div>
                   <div>
-                    <span className={`text-xs font-medium ${hintStrong}`}>
-                      <InlineMath math="\rho_s" />：水的密度 · kg/m³
-                    </span>
+                    <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                      <InlineMath math="\rho_s" /> · kg/m³
+                    </div>
                     <InputWithTrailingUnit
                       darkMode={darkMode}
-                      className="mt-1 w-full"
                       inputClassName={assistFieldInputCls}
                       value={rhoSStr}
                       onChange={(e) => setRhoSStr(e.target.value)}
-                      placeholder="水的密度，默认1000"
+                      placeholder="默认 1000"
                       unit="kg/m³"
                     />
                   </div>
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
-                    <span className={`text-xs font-medium ${hintStrong}`}>
-                      <InlineMath math="\rho_g" />：固体物料密度 · kg/m³
-                    </span>
+                    <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                      <InlineMath math="\rho_g" /> · kg/m³
+                    </div>
                     <InputWithTrailingUnit
                       darkMode={darkMode}
-                      className="mt-1 w-full"
                       inputClassName={assistFieldInputCls}
                       readOnly
                       tabIndex={-1}
                       aria-readonly
                       value={rhoGOk ? String(rhoGForm) : ''}
-                      placeholder="固体物料密度，同页主表"
+                      placeholder="同页主表"
                       unit="kg/m³"
                     />
                   </div>
-                </div>
-              </>
-            ) : (
-              <>
-                <div>
-                  <div className={`text-xs font-medium ${hintStrong}`}>
-                    <InlineMath math="C" />
+                </>
+              ) : (
+                <>
+                  <div>
+                    <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                      <InlineMath math="C" />
+                    </div>
+                    <InputWithTrailingUnit
+                      darkMode={darkMode}
+                      inputClassName={assistFieldInputCls}
+                      value={cStr}
+                      onChange={(e) => setCStr(e.target.value)}
+                      placeholder="固相体积，如 15"
+                    />
                   </div>
-                  <p className={`mt-0.5 text-[11px] leading-snug ${hintMuted}`}>
-                    填<strong>固相体积</strong>：与 <InlineMath math="C_A" />{' '}
-                    <strong>必须用同一单位</strong>（如均为 m³、mL、L）。可取量筒读数、析水/沉降后固体体积，或报告给出的固体体积当量。
-                  </p>
-                  <InputWithTrailingUnit
-                    darkMode={darkMode}
-                    className="mt-1 w-full"
-                    inputClassName={assistFieldInputCls}
-                    value={cStr}
-                    onChange={(e) => setCStr(e.target.value)}
-                    placeholder="固相体积，如15"
-                  />
-                  <p className={`mt-1 text-[11px] leading-snug ${hintMuted}`}>
-                    与 <InlineMath math="C_A" /> 同单位
-                  </p>
-                </div>
-                <div>
-                  <div className={`text-xs font-medium ${hintStrong}`}>
-                    <InlineMath math="C_A" />
+                  <div>
+                    <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                      <InlineMath math="C_A" />
+                    </div>
+                    <InputWithTrailingUnit
+                      darkMode={darkMode}
+                      inputClassName={assistFieldInputCls}
+                      value={caStr}
+                      onChange={(e) => setCaStr(e.target.value)}
+                      placeholder="浆体总体积，如 100"
+                    />
                   </div>
-                  <p className={`mt-0.5 text-[11px] leading-snug ${hintMuted}`}>
-                    填<strong>浆体混合物总体积</strong>（浆样中液体相与固体相各自占据的体积之和），与 <InlineMath math="C" />{' '}
-                    同单位。<strong>不可为 0</strong>。
+                </>
+              )}
+            </div>
+            <div className="assist-result">
+              <div
+                className={`rounded-lg border px-3 py-2 text-sm ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
+              >
+                <div className={`mb-1 text-xs font-semibold ${hintStrong}`}>
+                  <InlineMath math="C_V" />
+                </div>
+                <div className={`font-mono text-lg font-semibold ${hintStrong}`}>
+                  {cvCalcBusy ? cvStage || '…' : cvCommitted != null && Number.isFinite(cvCommitted) ? String(cvCommitted) : '—'}
+                </div>
+                {isMassAssist && !rhoGOk && cwStr.trim() !== '' ? (
+                  <p className={`mt-1 text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
+                    请先在主表填写 <InlineMath math="\rho_g" />。
                   </p>
-                  <InputWithTrailingUnit
-                    darkMode={darkMode}
-                    className="mt-1 w-full"
-                    inputClassName={assistFieldInputCls}
-                    value={caStr}
-                    onChange={(e) => setCaStr(e.target.value)}
-                    placeholder="浆体总体积，如100（与 C 同单位）"
-                  />
-                </div>
-              </>
-            )}
-
-            {isMassAssist ? (
-              <div
-                className={`rounded-lg border px-2.5 py-2 text-[11px] ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
-              >
-                <div className={`mb-1.5 text-xs font-semibold ${hintStrong}`}>中间计算结果</div>
-                <ul className={`space-y-1.5 leading-relaxed ${hintMuted}`}>
-                  <li className={`flex flex-wrap items-baseline gap-x-1 gap-y-0.5 ${hintStrong}`}>
-                    <InlineMath math="C_V" />
-                    <span>（体积浓度）=</span>
-                    {cvCommitted != null && Number.isFinite(cvCommitted) ? (
-                      <span className="font-mono font-semibold">{String(cvCommitted)}</span>
-                    ) : (
-                      '—'
-                    )}
-                  </li>
-                </ul>
+                ) : null}
+                {outOfUnitRange ? (
+                  <p className={`mt-1 text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
+                    结果超出 0～1，请核对单位。
+                  </p>
+                ) : null}
               </div>
-            ) : (
-              <div
-                className={`rounded-lg border px-2.5 py-2 text-xs ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
-              >
-                <div className={`mb-1 text-[11px] font-semibold ${hintStrong}`}>计算结果</div>
-                <div
-                  className={`mb-1.5 h-1.5 w-full overflow-hidden rounded-full ${darkMode ? 'bg-gray-700' : 'bg-gray-200'}`}
-                  aria-hidden
-                >
-                  <div
-                    className={`h-full rounded-full bg-blue-500 transition-[width] duration-1000 ease-linear`}
-                    style={{ width: `${cvCalcBarPct}%` }}
-                  />
-                </div>
-                <InlineMath math="C_V" />
-                <span className={hintMuted}> = </span>
-                {cvCalcBusy ? (
-                  <span className={hintMuted}>…</span>
-                ) : cvCommitted != null ? (
-                  <span className="font-mono text-sm font-semibold">{String(cvCommitted)}</span>
-                ) : (
-                  <span className={hintMuted}>—（点「计算」后显示并写入上方）</span>
-                )}
-              </div>
-            )}
-
-            {!isMassAssist && (
-              <p className={`text-[11px] leading-relaxed ${hintMuted}`}>
-                <span className="font-medium text-inherit">示例：</span>
-                量筒中浆样总体积 <InlineMath math="C_A=100\ \mathrm{mL}" />
-                ，固体体积 <InlineMath math="C=15\ \mathrm{mL}" />
-                ，则 <InlineMath math="C_V=0.15" />
-                （再点「计算」写入上方）。
-              </p>
-            )}
-
-            {isMassAssist && !rhoGOk && cwStr.trim() !== '' && (
-              <p className={`text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
-                请先在主表填写固体密度 <InlineMath math="\rho_g" />（kg/m³）。
-              </p>
-            )}
-
-            {outOfUnitRange && (
-              <p className={`text-[11px] leading-snug ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
-                当前比值超出 0～1，临界流速计算通常要求 <InlineMath math="C_V" /> 为小数形式 0～1；请核对试验定义或单位是否一致。
-              </p>
-            )}
-
-            <div className="flex flex-wrap justify-end gap-2 pt-0.5">
               <button
                 type="button"
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  darkMode ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpen(false)}
-              >
-                收起
-              </button>
-              <button
-                type="button"
-                disabled={isMassAssist ? !canCompute : !canCompute || cvCalcBusy}
+                disabled={!canCompute || cvCalcBusy}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-40 ${
                   darkMode ? 'bg-blue-600 hover:bg-blue-500' : 'bg-blue-600 hover:bg-blue-700'
                 }`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  if (isMassAssist) {
-                    if (!canCompute) return
-                    const cwN = parseFloat(norm(cwStr))
-                    const rhoSN = parseFloat(norm(rhoSStr))
-                    const rg = rhoGKgM3FromForm
-                    if (rg == null || isNaN(rg) || rg <= 0) return
-                    const dm = rg - rg * cwN + rhoSN * cwN
-                    if (!Number.isFinite(cwN) || !Number.isFinite(rhoSN) || Math.abs(dm) <= 1e-12) return
-                    const v = Math.round(((cwN * rhoSN) / dm) * 1e6) / 1e6
-                    setCvCommitted(v)
-                    onApplyCvFromRatio(String(v))
-                    setOpen(false)
-                    return
-                  }
                   if (!canCompute || cvCalcBusy) return
                   setCvCalcBusy(true)
-                  setCvCalcBarPct(0)
-                  window.requestAnimationFrame(() => setCvCalcBarPct(100))
-                  window.setTimeout(() => {
-                    const v = Math.round((c / ca) * 1e6) / 1e6
-                    if (!Number.isFinite(v)) {
+                  void (async () => {
+                    try {
+                      const v = await runWithPerceivedProgress(
+                        isMassAssist
+                          ? ['校核输入', '重量浓度换算', '写入结果']
+                          : ['校核输入', '体积浓度换算', '写入结果'],
+                        () => {
+                          if (isMassAssist) {
+                            const cwN = parseFloat(norm(cwStr))
+                            const rhoSN = parseFloat(norm(rhoSStr))
+                            const rg = rhoGKgM3FromForm
+                            if (rg == null || isNaN(rg) || rg <= 0) return NaN
+                            const dm = rg - rg * cwN + rhoSN * cwN
+                            if (!Number.isFinite(cwN) || !Number.isFinite(rhoSN) || Math.abs(dm) <= 1e-12) return NaN
+                            return Math.round(((cwN * rhoSN) / dm) * 1e6) / 1e6
+                          }
+                          return Math.round((c / ca) * 1e6) / 1e6
+                        },
+                        (snap) => setCvStage(snap.label),
+                      )
+                      if (!Number.isFinite(v)) return
+                      setCvCommitted(v)
+                      onApplyCvFromRatio(String(v))
+                      setOpen(false)
+                    } finally {
                       setCvCalcBusy(false)
-                      return
                     }
-                    setCvCommitted(v)
-                    onApplyCvFromRatio(String(v))
-                    setCvCalcBusy(false)
-                    setOpen(false)
-                  }, 1000)
+                  })()
                 }}
               >
-                计算
+                {cvCalcBusy ? cvStage || '计算' : '计算'}
               </button>
             </div>
           </div>
         </div>
-      )}
+      </AssistDialog>
     </div>
   )
 }
@@ -1511,7 +1419,6 @@ function FeiDarcyLambdaAssistField({
   feiLambdaAuxEpsilonCustom,
   setFeiLambdaAuxEpsilonCustom,
   onApplyLambda,
-  renderDescriptionWithMath,
 }: {
   darkMode: boolean
   language: 'zh' | 'en'
@@ -1534,8 +1441,8 @@ function FeiDarcyLambdaAssistField({
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const [panelPreview, setPanelPreview] = useState<FeiDarcyAssistPreviewRow | null>(null)
-  const [calcBarPct, setCalcBarPct] = useState(0)
   const [calcBusy, setCalcBusy] = useState(false)
+  const [calcStage, setCalcStage] = useState('')
 
   const norm = (s: string) => s.replace(/，/g, ',').replace(/,/g, '.').trim()
   const eta1 = parseFloat(norm(feiLambdaAuxEta1))
@@ -1545,8 +1452,10 @@ function FeiDarcyLambdaAssistField({
   useEffect(() => {
     if (!open) return
     const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
       const el = wrapRef.current
-      if (el && !el.contains(e.target as Node)) setOpen(false)
+      if (el && !el.contains(target)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -1563,11 +1472,6 @@ function FeiDarcyLambdaAssistField({
       ? `border-gray-500 text-gray-300 hover:bg-gray-500/40 ${open ? 'bg-gray-500/30' : ''}`
       : `border-gray-300 text-gray-500 hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}`
   }`
-  const panelCls = `absolute left-0 right-0 z-[60] mt-1.5 overflow-visible rounded-xl border shadow-lg ${
-    darkMode ? 'border-gray-500 bg-gray-800 text-gray-100' : 'border-gray-200 bg-white text-gray-900'
-  }`
-  const panelInnerCls = darkMode ? 'border-gray-600' : 'border-gray-100'
-  const labelCls = `block text-xs font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`
   const hintMuted = darkMode ? 'text-gray-400' : 'text-gray-600'
   const hintStrong = darkMode ? 'text-gray-200' : 'text-gray-800'
 
@@ -1598,8 +1502,6 @@ function FeiDarcyLambdaAssistField({
           value={inputValue}
           onChange={(e) => onInputChange(e.target.value)}
           onBlur={onInputBlur}
-          onClick={() => setOpen(true)}
-          onFocus={() => setOpen(true)}
           placeholder={placeholder}
           className={innerInputCls}
           aria-expanded={open}
@@ -1631,56 +1533,33 @@ function FeiDarcyLambdaAssistField({
         </button>
       </div>
 
-      {open && (
-        <div
-          id="fei-darcy-lambda-assist-panel"
-          className={panelCls}
-          role="region"
-          aria-labelledby="fei-darcy-lambda-input"
-        >
-          <div className={`border-b px-3 py-2.5 ${panelInnerCls}`}>
-            <div className={`text-xs font-semibold tracking-wide ${hintStrong}`}>
-              {language === 'en' ? (
-                <>
-                  Darcy friction factor — assist calculation (<InlineMath math="\lambda" />)
-                </>
-              ) : (
-                <>
-                  达西摩阻系数——辅助计算（<InlineMath math="\lambda" />）
-                </>
-              )}
-            </div>
-            <div
-              className={`mt-2 overflow-x-auto rounded-md py-1 text-sm ${darkMode ? 'text-gray-200' : 'text-gray-800'}`}
-            >
-              <FormulaFrame darkMode={darkMode} compact className="mb-0">
-                <BlockMath math={DARCY_FRICTION_EXPLICIT_LAMBDA_BLOCK_MATH} />
-              </FormulaFrame>
-            </div>
-            <div className={`mt-2 space-y-1 text-[11px] leading-relaxed ${hintMuted}`}>
-              {language === 'en' ? (
-                <div>
-                  <InlineMath math="\lambda" />: Darcy–Weisbach friction factor (dimensionless).
-                </div>
-              ) : (
-                <div>
-                  <InlineMath math="\lambda" />：达西摩阻系数（无量纲）。
-                </div>
-              )}
-            </div>
+      <AssistDialog
+        open={open}
+        onClose={() => setOpen(false)}
+        darkMode={darkMode}
+        titleId="fei-darcy-assist-title"
+        title={
+          language === 'en' ? (
+            <>Darcy friction factor (<InlineMath math="\lambda" />)</>
+          ) : (
+            <>达西摩阻系数——辅助计算（<InlineMath math="\lambda" />）</>
+          )
+        }
+      >
+        <div id="fei-darcy-lambda-assist-panel" className="assist-sheet" role="region">
+          <div className={`assist-formula overflow-x-auto ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
+            <FormulaFrame darkMode={darkMode} compact className="mb-0">
+              <BlockMath math={DARCY_FRICTION_EXPLICIT_LAMBDA_BLOCK_MATH} />
+            </FormulaFrame>
           </div>
-
-          <div className="space-y-3 px-3 py-3">
-            <div className="flex flex-wrap items-end gap-x-3 gap-y-2">
-              <div className="min-w-[10rem] flex-1">
-                <label className={labelCls}>
-                  {language === 'en'
-                    ? renderDescriptionWithMath('$\\eta_1$：mixture dynamic viscosity（Pa·s）')
-                    : renderDescriptionWithMath('$\\eta_1$：混合物动力粘度（Pa·s）')}
-                </label>
+          <div className="assist-work">
+            <div className="assist-fields">
+              <div>
+                <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                  <InlineMath math="\eta_1" /> · Pa·s
+                </div>
                 <InputWithTrailingUnit
                   darkMode={darkMode}
-                  className="mt-1"
                   inputClassName="text-sm py-2 rounded-none"
                   value={feiLambdaAuxEta1}
                   onChange={(e) => setFeiLambdaAuxEta1(e.target.value)}
@@ -1688,11 +1567,9 @@ function FeiDarcyLambdaAssistField({
                   unit="Pa·s"
                 />
               </div>
-              <div className="min-w-[12rem] flex-[1.35]">
-                <div className={labelCls}>
-                  {language === 'en'
-                    ? renderDescriptionWithMath('$\\varepsilon$：pipe wall absolute roughness（mm）')
-                    : renderDescriptionWithMath('$\\varepsilon$：管壁绝对粗糙度（mm）')}
+              <div>
+                <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                  <InlineMath math="\varepsilon" /> · mm
                 </div>
                 <SlurryEpsilonCombinedRow
                   darkMode={darkMode}
@@ -1706,106 +1583,38 @@ function FeiDarcyLambdaAssistField({
                 />
               </div>
             </div>
-
-            <div
-              className={`rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed ${
-                darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'
-              }`}
-            >
-              <div className={`font-semibold ${hintStrong}`}>
-                {language === 'en' ? 'Results' : '计算结果'}
-              </div>
-              <div className="mt-2 space-y-1.5">
-                <div
-                  className={`h-1.5 w-full overflow-hidden rounded-full ${darkMode ? 'bg-gray-700' : 'bg-gray-200'}`}
-                  aria-hidden
-                >
-                  <div
-                    className={`h-full rounded-full bg-blue-500 transition-[width] duration-1000 ease-linear`}
-                    style={{ width: `${calcBarPct}%` }}
-                  />
-                </div>
-                <p className={`${hintMuted}`}>
-                  {language === 'en' ? (
-                    <>
-                      Iteration criterion (same as server): relative residual{' '}
-                      <InlineMath math={'|\\lambda_{n+1}-\\lambda_n|\\,/\\max(\\lambda_n,10^{-12})'} />{' '}
-                      <InlineMath math="\lt 10^{-6}" />; at most {FEI_LAMBDA_ITER_MAX_STEPS} steps.
-                      {preview?.relResidual != null && (
-                        <>
-                          {' '}
-                          Last residual: {fmtFeiAssistNumber(preview.relResidual)}.
-                        </>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      {preview?.relResidual != null && (
-                        <>
-                          当前末步相对残差：{fmtFeiAssistNumber(preview.relResidual)}。
-                        </>
-                      )}
-                    </>
-                  )}
-                </p>
-              </div>
-              <dl className={`mt-1.5 space-y-1.5 ${hintMuted}`}>
-                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                  <dt className={`font-normal shrink-0 ${hintMuted}`}>
+            <div className="assist-result">
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs leading-relaxed ${
+                  darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'
+                }`}
+              >
+                <div className={`flex flex-wrap items-baseline justify-between gap-2 ${hintMuted}`}>
+                  <span>
                     <InlineMath math="\mathrm{Re}_B" />
-                    <span>
-                      {language === 'en' ? ' & flow regime' : ' 与流态'}
-                    </span>
-                  </dt>
-                  <dd className={`text-right font-normal font-sans tabular-nums ${hintStrong}`}>
+                    {language === 'en' ? ' / regime' : ' / 流态'}
+                  </span>
+                  <span className={`font-sans tabular-nums ${hintStrong}`}>
                     {preview != null && preview.Re_B != null && preview.flowRegime
                       ? `${fmtCell(preview.Re_B)}（${preview.flowRegime}）`
                       : '—'}
-                  </dd>
+                  </span>
                 </div>
-                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                  <dt className={`font-normal shrink-0 ${hintMuted}`}>
+                <div className={`mt-2 flex items-baseline justify-between gap-2 ${hintStrong}`}>
+                  <span>
                     <InlineMath math="\lambda" />
-                    <span>{language === 'en' ? ' (Darcy)' : '（达西摩阻系数）'}</span>
-                  </dt>
-                  <dd
-                    className={`text-right font-sans tabular-nums ${
-                      hasLambda ? `${hintStrong} font-bold` : `font-normal ${hintMuted}`
-                    }`}
-                  >
-                    {preview ? fmtCell(preview.lambda) : '—'}
-                  </dd>
+                  </span>
+                  <span className={`font-mono text-lg font-semibold ${hasLambda ? '' : hintMuted}`}>
+                    {calcBusy ? calcStage || '…' : preview ? fmtCell(preview.lambda) : '—'}
+                  </span>
                 </div>
-              </dl>
-            </div>
-
-            <p className={`text-[11px] leading-relaxed ${hintMuted}`}>
-              {language === 'en' ? (
-                <>
-                  Click <strong className="font-medium text-inherit">Calculate</strong> to iterate λ (about 1 s
-                  progress) and write it to the main field. The panel stays open so you can review the values; click
-                  outside or <strong className="font-medium text-inherit">Close</strong> when finished.
-                </>
-              ) : (
-                <>
-                  点击下方<strong className="font-medium text-inherit">「计算」</strong>
-                  后开始迭代并将 λ 写入主栏。<strong className="font-medium text-inherit">面板保持打开</strong>
-                  ，便于逐项核对辅助结果；完成后点击页面其他区域或<strong className="font-medium text-inherit">「收起」</strong>关闭。
-                </>
-              )}
-            </p>
-
-            <div className="flex justify-end gap-2 pt-0.5">
-              <button
-                type="button"
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  darkMode ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpen(false)}
-              >
-                {language === 'en' ? 'Close' : '收起'}
-              </button>
+                {preview?.relResidual != null ? (
+                  <p className={`mt-1 text-[11px] ${hintMuted}`}>
+                    {language === 'en' ? 'Residual ' : '残差 '}
+                    {fmtFeiAssistNumber(preview.relResidual)}
+                  </p>
+                ) : null}
+              </div>
               <button
                 type="button"
                 disabled={!canAttempt || calcBusy}
@@ -1816,22 +1625,29 @@ function FeiDarcyLambdaAssistField({
                 onClick={() => {
                   if (!canAttempt || calcBusy) return
                   setCalcBusy(true)
-                  setCalcBarPct(0)
-                  window.requestAnimationFrame(() => setCalcBarPct(100))
-                  window.setTimeout(() => {
-                    const p = computeAssistPreview()
-                    setPanelPreview(p)
-                    if (p.lambda != null) onApplyLambda(p)
-                    setCalcBusy(false)
-                  }, 1000)
+                  void (async () => {
+                    try {
+                      const p = await runWithPerceivedProgress(
+                        language === 'en'
+                          ? ['Check inputs', 'Iterate λ', 'Write result']
+                          : ['校核输入', '迭代摩阻系数', '写入结果'],
+                        () => computeAssistPreview(),
+                        (snap) => setCalcStage(snap.label),
+                      )
+                      setPanelPreview(p)
+                      if (p.lambda != null) onApplyLambda(p)
+                    } finally {
+                      setCalcBusy(false)
+                    }
+                  })()
                 }}
               >
-                {language === 'en' ? 'Calculate' : '计算'}
+                {calcBusy ? calcStage || (language === 'en' ? 'Calculate' : '计算') : language === 'en' ? 'Calculate' : '计算'}
               </button>
             </div>
           </div>
         </div>
-      )}
+      </AssistDialog>
     </div>
   )
 }
@@ -1993,7 +1809,7 @@ function LiuDezhongOmegaBinghamField({
     omega_i: number
   } | null>(null)
   const [binghamCalcBusy, setBinghamCalcBusy] = useState(false)
-  const [binghamCalcBarPct, setBinghamCalcBarPct] = useState(0)
+  const [binghamStage, setBinghamStage] = useState('')
 
   useEffect(() => {
     const rg = parameters.rho_g
@@ -2009,8 +1825,10 @@ function LiuDezhongOmegaBinghamField({
   useEffect(() => {
     if (!open) return
     const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
       const el = wrapRef.current
-      if (el && !el.contains(e.target as Node)) setOpen(false)
+      if (el && !el.contains(target)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -2077,11 +1895,6 @@ function LiuDezhongOmegaBinghamField({
       ? `border-gray-500/80 text-gray-300 hover:bg-gray-700/60 ${open ? 'bg-gray-700/35' : ''}`
       : `border-gray-200 text-gray-500 hover:bg-gray-50 ${open ? 'bg-gray-50/90' : ''}`
   }`
-  const panelCls = `absolute left-0 right-0 z-50 mt-1.5 max-h-[min(70vh,32rem)] overflow-y-auto overflow-x-hidden rounded-xl border shadow-lg ${
-    darkMode ? 'border-gray-500 bg-gray-800 text-gray-100' : 'border-gray-200 bg-white text-gray-900'
-  }`
-  const panelInnerCls = darkMode ? 'border-gray-600' : 'border-gray-100'
-
   return (
     <div className="relative min-w-0 flex-1" ref={wrapRef}>
       <div
@@ -2099,8 +1912,6 @@ function LiuDezhongOmegaBinghamField({
           value={inputValue}
           onChange={(e) => onInputChange(e.target.value)}
           onBlur={onInputBlur}
-          onClick={() => setOpen(true)}
-          onFocus={() => setOpen(true)}
           placeholder={placeholder}
           className={`min-w-0 flex-1 border-0 bg-transparent px-3 py-2.5 text-base focus:outline-none focus:ring-0 ${
             darkMode ? 'text-gray-100 placeholder-gray-400' : 'text-gray-900 placeholder-gray-400'
@@ -2134,297 +1945,120 @@ function LiuDezhongOmegaBinghamField({
         </button>
       </div>
 
-      {open && (
-        <div id="liu-omega-bingham-panel" className={panelCls} role="region" aria-labelledby="liu-omega-bingham-input">
-          <header className={`flex min-h-[2.75rem] flex-col justify-center gap-2 border-b px-3 py-2.5 ${panelInnerCls}`}>
-            <div className={`text-xs font-semibold leading-snug tracking-wide ${hintStrong}`}>
-              {en ? (
-                <>
-                  Weighted mean settling velocity · assist (<InlineMath math="\omega" />)
-                </>
-              ) : (
-                <>
-                  似均质中加权平均沉速——辅助计算（<InlineMath math="\omega" />）
-                </>
-              )}
-            </div>
+      <AssistDialog
+        open={open}
+        onClose={() => setOpen(false)}
+        darkMode={darkMode}
+        titleId="liu-bingham-assist-title"
+        title={
+          en ? (
+            <>Weighted settling velocity (<InlineMath math="\omega_i" />)</>
+          ) : (
+            <>似均质加权沉速——辅助计算（<InlineMath math="\omega_i" />）</>
+          )
+        }
+      >
+        <div id="liu-omega-bingham-panel" className="assist-sheet" role="region">
+          <div className={`assist-formula ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
             <FormulaFrame darkMode={darkMode} compact className="mb-0">
-              <div className="flex w-full min-w-0 flex-col items-center gap-2">
+              <div className="flex flex-wrap items-center justify-center gap-x-5">
                 <BlockMath math="d_L=\dfrac{\left(\eta/\rho_k\right)^{2/3}}{\left[g\left(\rho_g/\rho_k-1\right)\right]^{1/3}}" />
                 <BlockMath math="\omega_L=\left[g\left(\dfrac{\rho_g}{\rho_k}-1\right)\dfrac{\eta}{\rho_k}\right]^{1/3}" />
                 <BlockMath math="N_d=\dfrac{d_i}{d_L}" />
-                <BlockMath math="N_w=\dfrac{20.5209}{N_d}\left[\left(1+\dfrac{N_d^{1.5}}{0.213^{0.5}\times 4.53^2}\right)^{0.5}-1\right]^2" />
                 <BlockMath math="\omega_i=N_w\cdot\omega_L" />
               </div>
+              <BlockMath math="N_w=\dfrac{20.5209}{N_d}\left[\left(1+\dfrac{N_d^{1.5}}{0.213^{0.5}\times 4.53^2}\right)^{0.5}-1\right]^2" />
             </FormulaFrame>
-            <p className={`whitespace-normal sm:whitespace-nowrap overflow-x-auto text-[10px] leading-snug ${hintMuted}`}>
-              {en ? (
-                <span>
-                  <InlineMath math="d_L" />: standard length scale;&nbsp;
-                  <InlineMath math="\omega_L" />: reference settling velocity;&nbsp;
-                  <InlineMath math="N_d" /> / <InlineMath math="N_w" />: dimensionless groups;&nbsp;
-                  <InlineMath math="\omega_i" />: settling speed for&nbsp;
-                  <InlineMath math="d_i" />.
-                </span>
-              ) : (
-                <span>
-                  <InlineMath math="d_L" />
-                  （标准度量粒径）；<InlineMath math="\omega_L" />
-                  （标准度量沉速）；<InlineMath math="N_d" />
-                  （无因次粒径数）；<InlineMath math="N_w" />
-                  （无因次沉降数）；<InlineMath math="\omega_i" />
-                  （粒径沉速）。
-                </span>
-              )}
-            </p>
-          </header>
-
-          <div className="space-y-3 px-3 py-3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="min-w-0 space-y-1.5">
-                <span className={`block text-[11px] font-medium leading-snug ${hintStrong}`}>
-                  {fj ? (
-                    en ? (
-                      <>
-                        <InlineMath math="\rho_g" /> (kg/m³): step 1 inputs on this page; editable
-                      </>
-                    ) : (
-                      <>
-                        <InlineMath math="\rho_g" />
-                        ：固体密度（kg/m³）；取本页步骤「1」参数，可修改
-                      </>
-                    )
-                  ) : (
-                    <>
-                      <InlineMath math="\rho_g" />
-                      {en ? ': solid density · kg/m³' : '：固体密度 · kg/m³'}
-                    </>
-                  )}
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  inputClassName="text-sm py-2.5"
-                  value={rhoGStr}
-                  onChange={(e) => setRhoGStr(e.target.value)}
-                  placeholder={en ? 'e.g. 2500' : '固体密度，如2500'}
-                  unit="kg/m³"
-                />
+          </div>
+          <div className="assist-work">
+          <div className="assist-fields">
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\rho_g" /> · kg/m³
               </div>
-              <div className="min-w-0 space-y-1.5">
-                <span className={`block text-[11px] font-medium leading-snug ${hintStrong}`}>
-                  {fj ? (
-                    en ? (
-                      <>
-                        <InlineMath math="\rho_k" /> (kg/m³): mixture density&nbsp;
-                        <InlineMath math="\rho_1" />
-                        &nbsp;from step 1; editable
-                      </>
-                    ) : (
-                      <>
-                        <InlineMath math="\rho_k" />
-                        （浆体密度，kg/m³）：取步骤「1」计算结果&nbsp;
-                        <InlineMath math="\rho_1" />
-                        ，可修改
-                      </>
-                    )
-                  ) : (
-                    <>
-                      <InlineMath math="\rho_k" />
-                      {en ? ': slurry density · kg/m³' : '：浆体密度 · kg/m³'}
-                    </>
-                  )}
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  inputClassName="text-sm py-2.5"
-                  value={rhoKStr}
-                  onChange={(e) => setRhoKStr(e.target.value)}
-                  placeholder={en ? 'e.g. 1200' : '浆体密度，如1200'}
-                  unit="kg/m³"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="min-w-0 space-y-1.5">
-                <span className={`block text-[11px] font-medium leading-snug ${hintStrong}`}>
-                  {fj ? (
-                    en ? (
-                      <>
-                        <InlineMath math="\eta" /> (Pa·s): stiffness from step 2; editable
-                      </>
-                    ) : (
-                      <>
-                        <InlineMath math="\eta" />
-                        ：混合物动力粘度（刚度系数，Pa·s）；取步骤「2」参数，可修改
-                      </>
-                    )
-                  ) : (
-                    <>
-                      <InlineMath math="\eta" />
-                      {en ? ': Bingham stiffness · Pa·s' : '：宾汉体刚度系数 · Pa·s'}
-                    </>
-                  )}
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  inputClassName="text-sm py-2.5"
-                  value={gbStr}
-                  onChange={(e) => setGbStr(e.target.value)}
-                  placeholder={en ? 'e.g. 0.01' : '如 0.01'}
-                  unit="Pa·s"
-                />
-              </div>
-              <div className="min-w-0 space-y-1.5">
-                <span className={`block text-[11px] font-medium leading-snug ${hintStrong}`}>
-                  {fj ? (
-                    en ? (
-                      <>
-                        <InlineMath math="d_i" /> (m): enter particle size (required)
-                      </>
-                    ) : (
-                      <>
-                        <InlineMath math="d_i" />
-                        ：代表粒径（m）；此项须手填
-                      </>
-                    )
-                  ) : (
-                    <>
-                      <InlineMath math="d_i" />
-                      {en ? ': particle size · m' : '：物料粒径 · m'}
-                    </>
-                  )}
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  inputClassName="text-sm py-2.5"
-                  value={diMStr}
-                  onChange={(e) => setDiMStr(e.target.value)}
-                  placeholder={en ? 'e.g. 2e-4' : '如 2e-4'}
-                  unit="m"
-                />
-              </div>
-            </div>
-
-            <div className="min-w-0 space-y-1.5">
-              <span className={`block text-[11px] font-medium leading-snug ${hintStrong}`}>
-                {fj ? (
-                  en ? (
-                    <>
-                      <InlineMath math="g" /> (m/s²): linked to page&nbsp;
-                      <InlineMath math="g" />
-                      ; editable
-                    </>
-                  ) : (
-                    <>
-                      <InlineMath math="g" />
-                      ：重力加速度（m/s²）；取本页参数，可修改
-                    </>
-                  )
-                ) : (
-                  <>
-                    <InlineMath math="g" />
-                    {en ? ': gravity · m/s²' : '：重力加速度 · m/s²'}
-                  </>
-                )}
-              </span>
               <InputWithTrailingUnit
                 darkMode={darkMode}
-                inputClassName="text-sm py-2.5"
+                inputClassName="text-sm py-2"
+                value={rhoGStr}
+                onChange={(e) => setRhoGStr(e.target.value)}
+                placeholder={fj ? (en ? 'from this page' : '同页') : en ? 'e.g. 2500' : '如 2500'}
+                unit="kg/m³"
+              />
+            </div>
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\rho_k" /> · kg/m³
+              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName="text-sm py-2"
+                value={rhoKStr}
+                onChange={(e) => setRhoKStr(e.target.value)}
+                placeholder={en ? 'e.g. 1200' : '如 1200'}
+                unit="kg/m³"
+              />
+            </div>
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\eta" /> · Pa·s
+              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName="text-sm py-2"
+                value={gbStr}
+                onChange={(e) => setGbStr(e.target.value)}
+                placeholder={en ? 'e.g. 0.01' : '如 0.01'}
+                unit="Pa·s"
+              />
+            </div>
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="d_i" /> · m
+              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName="text-sm py-2"
+                value={diMStr}
+                onChange={(e) => setDiMStr(e.target.value)}
+                placeholder={en ? 'e.g. 2e-4' : '如 2e-4'}
+                unit="m"
+              />
+            </div>
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="g" /> · m/s²
+              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName="text-sm py-2"
                 value={gStr}
                 onChange={(e) => setGStr(e.target.value)}
-                placeholder={en ? 'default 9.81' : '默认值 9.81'}
+                placeholder={en ? '9.81' : '9.81'}
                 unit="m/s²"
               />
             </div>
-
+          </div>
+          <div className="assist-result">
             <div
-              className={`rounded-lg border px-2.5 py-2 text-[11px] ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
+              className={`rounded-lg border px-3 py-2 text-[11px] ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
             >
-              <div className={`mb-1.5 text-xs font-semibold ${hintStrong}`}>中间计算结果</div>
-              <div
-                className={`mb-1.5 h-1.5 w-full overflow-hidden rounded-full ${darkMode ? 'bg-gray-700' : 'bg-gray-200'}`}
-                aria-hidden
-              >
-                <div
-                  className="h-full rounded-full bg-blue-500 transition-[width] duration-1000 ease-linear"
-                  style={{ width: `${binghamCalcBarPct}%` }}
-                />
+              <div className={`flex flex-wrap gap-x-3 gap-y-1 ${hintMuted}`}>
+                <span><InlineMath math="d_L" /> = {binghamCommitted && Number.isFinite(binghamCommitted.D_L) ? String(Math.round(binghamCommitted.D_L * 1e9) / 1e9) : '—'} m</span>
+                <span><InlineMath math="\\omega_L" /> = {binghamCommitted && Number.isFinite(binghamCommitted.W_L) ? String(Math.round(binghamCommitted.W_L * 1e9) / 1e9) : '—'} m/s</span>
+                <span><InlineMath math="N_d" /> = {binghamCommitted && Number.isFinite(binghamCommitted.N_d) ? formatLiuBinghamAuxScalar(binghamCommitted.N_d) : '—'}</span>
+                <span><InlineMath math="N_w" /> = {binghamCommitted && Number.isFinite(binghamCommitted.N_w) ? formatLiuBinghamAuxScalar(binghamCommitted.N_w) : '—'}</span>
               </div>
-              <ul className={`space-y-1.5 leading-relaxed ${hintMuted}`}>
-                <li className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
-                  <InlineMath math="d_L" />
-                  <span>（标准度量粒径）=</span>
-                  {binghamCommitted && Number.isFinite(binghamCommitted.D_L) ? (
-                    <span className="font-mono font-semibold">{String(Math.round(binghamCommitted.D_L * 1e9) / 1e9)}</span>
-                  ) : (
-                    '—'
-                  )}
-                  <span>m</span>
-                </li>
-                <li className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
-                  <InlineMath math="\omega_L" />
-                  <span>（标准度量沉速）=</span>
-                  {binghamCommitted && Number.isFinite(binghamCommitted.W_L) ? (
-                    <span className="font-mono font-semibold">{String(Math.round(binghamCommitted.W_L * 1e9) / 1e9)}</span>
-                  ) : (
-                    '—'
-                  )}
-                  <span>m/s</span>
-                </li>
-                <li className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
-                  <InlineMath math="N_d" />
-                  <span>（无因次粒径数）=</span>
-                  {binghamCommitted && Number.isFinite(binghamCommitted.N_d) ? (
-                    <span className="font-mono font-semibold">{formatLiuBinghamAuxScalar(binghamCommitted.N_d)}</span>
-                  ) : (
-                    '—'
-                  )}
-                </li>
-                <li className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
-                  <InlineMath math="N_w" />
-                  <span>（无因次沉降数）=</span>
-                  {binghamCommitted && Number.isFinite(binghamCommitted.N_w) ? (
-                    <span className="font-mono font-semibold">{formatLiuBinghamAuxScalar(binghamCommitted.N_w)}</span>
-                  ) : (
-                    '—'
-                  )}
-                </li>
-                <li className={`flex flex-wrap items-baseline gap-x-1 gap-y-0.5 ${hintStrong}`}>
-                  <InlineMath math="\omega_i" />
-                  <span>（粒径沉速）=</span>
-                  {binghamCommitted && Number.isFinite(binghamCommitted.omega_i) ? (
-                    <span className="font-mono font-semibold">{formatLiuBinghamAuxScalar(binghamCommitted.omega_i)}</span>
-                  ) : (
-                    '—'
-                  )}
-                  <span>m/s</span>
-                </li>
-              </ul>
+              <div className={`mt-2 font-mono text-lg font-semibold ${hintStrong}`}>
+                <InlineMath math="\\omega_i" /> = {binghamCalcBusy ? binghamStage || '…' : binghamCommitted && Number.isFinite(binghamCommitted.omega_i) ? formatLiuBinghamAuxScalar(binghamCommitted.omega_i) : '—'} m/s
+              </div>
+              {!deltaOk && (rhoGStr || rhoKStr || gbStr) ? (
+                <p className={`mt-1 ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>需 ρ_g &gt; ρ_k &gt; 0，且 η、g 为正。</p>
+              ) : null}
+              {deltaOk && !nwOk && gbStr && diMStr ? (
+                <p className={`mt-1 ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>请检查 d_i，使 N_d 有效。</p>
+              ) : null}
             </div>
-
-            {!deltaOk && (rhoGStr || rhoKStr || gbStr) && (
-              <p className={`text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
-                需满足 <InlineMath math="\rho_g>\rho_k" />、<InlineMath math="\rho_k>0" />、<InlineMath math="\eta>0" />、<InlineMath math="g>0" />。
-              </p>
-            )}
-            {deltaOk && !nwOk && gbStr && diMStr && (
-              <p className={`text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
-                请检查 <InlineMath math="d_L" />、<InlineMath math="d_i" />、<InlineMath math="\omega_L" />，使 <InlineMath math="N_d" /> 有效且根号内非负。
-              </p>
-            )}
-
-            <div className="flex flex-wrap justify-end gap-2 pt-0.5">
-              <button
-                type="button"
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  darkMode ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpen(false)}
-              >
-                收起
-              </button>
+            <div className="flex justify-end">
               <button
                 type="button"
                 disabled={!omegaFillOk || binghamCalcBusy}
@@ -2435,37 +2069,40 @@ function LiuDezhongOmegaBinghamField({
                 onClick={() => {
                   if (!omegaFillOk || binghamCalcBusy) return
                   setBinghamCalcBusy(true)
-                  setBinghamCalcBarPct(0)
-                  window.requestAnimationFrame(() => setBinghamCalcBarPct(100))
-                  window.setTimeout(() => {
-                    setBinghamCommitted({
-                      D_L,
-                      W_L,
-                      N_d,
-                      N_w: N_w_from_nd,
-                      omega_i: omega_i_prime,
-                    })
-                    const omegaStr = formatLiuOmegaIFill(omega_i_prime)
-                    if (!omegaStr) {
+                  void (async () => {
+                    try {
+                      const omegaStr = await runWithPerceivedProgress(
+                        ['校核输入', '计算沉速', '写入结果'],
+                        () => formatLiuOmegaIFill(omega_i_prime),
+                        (snap) => setBinghamStage(snap.label),
+                      )
+                      if (!omegaStr) return
+                      setBinghamCommitted({
+                        D_L,
+                        W_L,
+                        N_d,
+                        N_w: N_w_from_nd,
+                        omega_i: omega_i_prime,
+                      })
+                      const etaParsed = Number(norm(gbStr))
+                      onApplyOmega(
+                        omegaStr,
+                        Number.isFinite(etaParsed) && etaParsed > 0 ? { eta: etaParsed } : undefined
+                      )
+                      setOpen(false)
+                    } finally {
                       setBinghamCalcBusy(false)
-                      return
                     }
-                    const etaParsed = Number(norm(gbStr))
-                    onApplyOmega(
-                      omegaStr,
-                      Number.isFinite(etaParsed) && etaParsed > 0 ? { eta: etaParsed } : undefined
-                    )
-                    setBinghamCalcBusy(false)
-                    setOpen(false)
-                  }, 1000)
+                  })()
                 }}
               >
-                计算
+                {binghamCalcBusy ? binghamStage || '计算' : '计算'}
               </button>
             </div>
           </div>
+          </div>
         </div>
-      )}
+      </AssistDialog>
     </div>
   )
 }
@@ -2504,7 +2141,7 @@ function LiuDezhongOmegaSStokesField({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const [stokesCommittedWs, setStokesCommittedWs] = useState<number | null>(null)
   const [stokesCalcBusy, setStokesCalcBusy] = useState(false)
-  const [stokesCalcBarPct, setStokesCalcBarPct] = useState(0)
+  const [stokesStage, setStokesStage] = useState('')
 
   useEffect(() => {
     const rg = parameters.rho_g
@@ -2542,8 +2179,10 @@ function LiuDezhongOmegaSStokesField({
   useEffect(() => {
     if (!open) return
     const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
       const el = wrapRef.current
-      if (el && !el.contains(e.target as Node)) setOpen(false)
+      if (el && !el.contains(target)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -2583,12 +2222,7 @@ function LiuDezhongOmegaSStokesField({
       ? `border-gray-500 text-gray-300 hover:bg-gray-500/40 ${open ? 'bg-gray-500/30' : ''}`
       : `border-gray-300 text-gray-500 hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}`
   }`
-  const panelCls = `absolute left-0 right-0 z-50 mt-1.5 max-h-[min(70vh,32rem)] overflow-y-auto overflow-x-hidden rounded-xl border shadow-lg ${
-    darkMode ? 'border-gray-500 bg-gray-800 text-gray-100' : 'border-gray-200 bg-white text-gray-900'
-  }`
-  const panelInnerCls = darkMode ? 'border-gray-600' : 'border-gray-100'
   const stokesAssistInputCls = 'text-sm py-2'
-  const hintMuted = darkMode ? 'text-gray-400' : 'text-gray-600'
   const hintStrong = darkMode ? 'text-gray-200' : 'text-gray-800'
 
   return (
@@ -2604,8 +2238,6 @@ function LiuDezhongOmegaSStokesField({
           value={inputValue}
           onChange={(e) => onInputChange(e.target.value)}
           onBlur={onInputBlur}
-          onClick={() => setOpen(true)}
-          onFocus={() => setOpen(true)}
           placeholder={placeholder}
           className={innerInputCls}
           aria-expanded={open}
@@ -2629,140 +2261,92 @@ function LiuDezhongOmegaSStokesField({
         </button>
       </div>
 
-      {open && (
-        <div id="liu-omega-s-stokes-panel" className={panelCls} role="region" aria-labelledby="liu-omega-s-stokes-input">
-          <header className={`flex min-h-[2.75rem] flex-col justify-center gap-2 border-b px-3 py-2.5 ${panelInnerCls}`}>
-            <div className={`text-xs font-semibold leading-snug tracking-wide ${hintStrong}`}>
-              水中加权平均沉速（斯托克斯）——辅助计算（<InlineMath math="\omega_s" />）
-            </div>
+      <AssistDialog open={open} onClose={() => setOpen(false)} darkMode={darkMode} titleId="liu-stokes-assist-title"
+        title={<>水中加权平均沉速——辅助计算（<InlineMath math="\\omega_s" />）</>}>
+        <div id="liu-omega-s-stokes-panel" className="assist-sheet" role="region">
+          <div className={`assist-formula overflow-x-auto ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
             <FormulaFrame darkMode={darkMode} compact className="mb-0">
-              <BlockMath math="\omega_s=\dfrac{g(\rho_g-\rho_w)d_i^2}{18\mu_w}" />
+              <BlockMath math="\\omega_s=\\dfrac{g(\\rho_g-\\rho_w)d_i^2}{18\\mu_w}" />
             </FormulaFrame>
-            <p className={`whitespace-nowrap overflow-x-auto text-[10px] leading-snug ${hintMuted}`}>
-              <InlineMath math="\omega_s" />
-              （水中加权平均沉速）；
-            </p>
-          </header>
-
-          <div className="space-y-3 px-3 py-3">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div>
-                <span className={`text-xs font-medium ${hintStrong}`}>
-                  <InlineMath math="\rho_g" />：颗粒密度 · kg/m³
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  className="mt-1 w-full"
-                  inputClassName={stokesAssistInputCls}
-                  value={rhoGStr}
-                  onChange={(e) => setRhoGStr(e.target.value)}
-                  placeholder="颗粒密度，如2500"
-                  unit="kg/m³"
-                />
+          </div>
+          <div className="assist-work">
+            <div className="assist-fields">
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\rho_g" /> · kg/m³
               </div>
-              <div>
-                <span className={`text-xs font-medium ${hintStrong}`}>
-                  <InlineMath math="\rho_w" />：水密度 · kg/m³
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  className="mt-1 w-full"
-                  inputClassName={stokesAssistInputCls}
-                  value={rhoWStr}
-                  onChange={(e) => setRhoWStr(e.target.value)}
-                  placeholder="水密度，默认1000"
-                  unit="kg/m³"
-                />
-              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName={stokesAssistInputCls}
+                value={rhoGStr}
+                onChange={(e) => setRhoGStr(e.target.value)}
+                placeholder="如 2500"
+                unit="kg/m³"
+              />
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div>
-                <span className={`text-xs font-medium ${hintStrong}`}>
-                  <InlineMath math="d_i" />：物料粒径 · m
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  className="mt-1 w-full"
-                  inputClassName={stokesAssistInputCls}
-                  value={diMStr}
-                  onChange={(e) => setDiMStr(e.target.value)}
-                  placeholder="与同页 ω 辅助一致，如 2e-4"
-                  unit="m"
-                />
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\rho_w" /> · kg/m³
               </div>
-              <div>
-                <span className={`text-xs font-medium ${hintStrong}`}>
-                  <InlineMath math="\mu_w" />：水动力粘度 · Pa·s
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  className="mt-1 w-full"
-                  inputClassName={stokesAssistInputCls}
-                  value={muWStr}
-                  onChange={(e) => setMuWStr(e.target.value)}
-                  placeholder="水动力粘度，默认 0.0010559 Pa·s"
-                  unit="Pa·s"
-                />
-              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName={stokesAssistInputCls}
+                value={rhoWStr}
+                onChange={(e) => setRhoWStr(e.target.value)}
+                placeholder="默认 1000"
+                unit="kg/m³"
+              />
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div>
-                <span className={`text-xs font-medium ${hintStrong}`}>
-                  <InlineMath math="g" />：重力加速度 · m/s²
-                </span>
-                <InputWithTrailingUnit
-                  darkMode={darkMode}
-                  className="mt-1 w-full"
-                  inputClassName={stokesAssistInputCls}
-                  value={gStr}
-                  onChange={(e) => setGStr(e.target.value)}
-                  placeholder="重力加速度，默认值 9.81"
-                  unit="m/s²"
-                />
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="d_i" /> · m
               </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName={stokesAssistInputCls}
+                value={diMStr}
+                onChange={(e) => setDiMStr(e.target.value)}
+                placeholder="如 2e-4"
+                unit="m"
+              />
             </div>
-            <div
-              className={`rounded-lg border px-2.5 py-2 text-[11px] ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}
-            >
-              <div className={`mb-1.5 text-xs font-semibold ${hintStrong}`}>中间计算结果</div>
-              <div
-                className={`mb-1.5 h-1.5 w-full overflow-hidden rounded-full ${darkMode ? 'bg-gray-700' : 'bg-gray-200'}`}
-                aria-hidden
-              >
-                <div
-                  className="h-full rounded-full bg-blue-500 transition-[width] duration-1000 ease-linear"
-                  style={{ width: `${stokesCalcBarPct}%` }}
-                />
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="\\mu_w" /> · Pa·s
               </div>
-              <ul className={`space-y-1.5 leading-relaxed ${hintMuted}`}>
-                <li className={`flex flex-wrap items-baseline gap-x-1 gap-y-0.5 ${hintStrong}`}>
-                  <InlineMath math="\omega_s" />
-                  <span>（水中加权平均沉速）=</span>
-                  {stokesCommittedWs != null && Number.isFinite(stokesCommittedWs) ? (
-                    <span className="font-mono font-semibold">{formatLiuBinghamAuxScalar(stokesCommittedWs)}</span>
-                  ) : (
-                    '—'
-                  )}
-                  <span>m/s</span>
-                </li>
-              </ul>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName={stokesAssistInputCls}
+                value={muWStr}
+                onChange={(e) => setMuWStr(e.target.value)}
+                placeholder="默认 0.001"
+                unit="Pa·s"
+              />
             </div>
-            {!ok && (rhoGStr || rhoWStr || diMStr || muWStr) && (
-              <p className={`text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>
-                需满足 <InlineMath math="\rho_g>\rho_w>0" />、<InlineMath math="d_i>0" />、<InlineMath math="\mu_w>0" />、<InlineMath math="g>0" />。
-              </p>
-            )}
-            <div className="flex flex-wrap justify-end gap-2 pt-0.5">
-              <button
-                type="button"
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  darkMode ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpen(false)}
-              >
-                收起
-              </button>
+            <div>
+              <div className={`mb-1 text-xs font-medium ${hintStrong}`}>
+                <InlineMath math="g" /> · m/s²
+              </div>
+              <InputWithTrailingUnit
+                darkMode={darkMode}
+                inputClassName={stokesAssistInputCls}
+                value={gStr}
+                onChange={(e) => setGStr(e.target.value)}
+                placeholder="9.81"
+                unit="m/s²"
+              />
+            </div>
+            </div>
+            <div className="assist-result">
+              <div className={`rounded-lg border px-3 py-2 ${darkMode ? 'border-gray-600 bg-gray-900/40' : 'border-gray-200 bg-gray-50'}`}>
+                <div className={`text-xs font-semibold ${hintStrong}`}><InlineMath math="\\omega_s" /></div>
+                <div className={`font-mono text-lg font-semibold ${hintStrong}`}>
+                  {stokesCalcBusy ? stokesStage || '…' : stokesCommittedWs != null && Number.isFinite(stokesCommittedWs) ? formatLiuBinghamAuxScalar(stokesCommittedWs) : '—'} m/s
+                </div>
+                {!ok && (rhoGStr || rhoWStr || diMStr || muWStr) ? (
+                  <p className={`mt-1 text-[11px] ${darkMode ? 'text-amber-300' : 'text-amber-800'}`}>需 ρ_g &gt; ρ_w &gt; 0，且 d_i、μ_w、g 为正。</p>
+                ) : null}
+              </div>
               <button
                 type="button"
                 disabled={!ok || stokesCalcBusy}
@@ -2773,22 +2357,28 @@ function LiuDezhongOmegaSStokesField({
                 onClick={() => {
                   if (!ok || stokesCalcBusy || !Number.isFinite(omegaSRounded)) return
                   setStokesCalcBusy(true)
-                  setStokesCalcBarPct(0)
-                  window.requestAnimationFrame(() => setStokesCalcBarPct(100))
-                  window.setTimeout(() => {
-                    setStokesCommittedWs(omegaSRounded)
-                    onApplyOmegaS(formatLiuSlurryVelocityRawInput(omegaSRounded), { dM: d_i_m })
-                    setStokesCalcBusy(false)
-                    setOpen(false)
-                  }, 1000)
+                  void (async () => {
+                    try {
+                      const text = await runWithPerceivedProgress(
+                        ['校核输入', '斯托克斯沉速', '写入结果'],
+                        () => formatLiuSlurryVelocityRawInput(omegaSRounded),
+                        (snap) => setStokesStage(snap.label),
+                      )
+                      setStokesCommittedWs(omegaSRounded)
+                      onApplyOmegaS(text, { dM: d_i_m })
+                      setOpen(false)
+                    } finally {
+                      setStokesCalcBusy(false)
+                    }
+                  })()
                 }}
               >
-                计算
+                {stokesCalcBusy ? stokesStage || '计算' : '计算'}
               </button>
             </div>
           </div>
         </div>
-      )}
+      </AssistDialog>
     </div>
   )
 }
@@ -3412,12 +3002,13 @@ function SlurryClearHydraulicGradeChartBlock({
       clearOk && chartData.every((r: MergedHydraulicRow) => r.headClear != null)
         ? chartData.map((r: MergedHydraulicRow) => ({ L: r.L, H: r.headClear as number }))
         : []
-    const extra: { curve: { L: number; H: number }[]; color: string; legend: string }[] = []
+    const extra: { curve: { L: number; H: number }[]; color: string; legend: string; fill?: boolean }[] = []
     if (terrainDrawOk && showTerrainLine) {
       extra.push({
         curve: chartData.map((r) => ({ L: r.L, H: interpolateTerrainZ(r.L, terrainVerts) })),
         color: TERRAIN_EXPORT_LINE,
         legend: '地形线（高程）',
+        fill: true,
       })
     }
     if (terrainDrawOk && showMaxPressLine) {
@@ -3460,7 +3051,7 @@ function SlurryClearHydraulicGradeChartBlock({
   if (!slurryOk || chartData.length === 0) return null
 
   return (
-    <div className={`rounded-xl border-2 p-5 mt-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+    <div className={`mt-5 rounded-xl border p-5 shadow-card ${darkMode ? 'border-gray-700 bg-gray-800' : 'border-gray-200 bg-white'}`}>
       <div className="flex items-center justify-between mb-3">
         <div className={`text-lg font-semibold ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
           {language === 'en' ? 'Hydraulic grade line' : '水力坡度线'}
@@ -3598,9 +3189,9 @@ function SlurryClearHydraulicGradeChartBlock({
 
       <div className="flex flex-col gap-3">
         <div id="slurry-hydraulic-grade-chart" className="min-h-[380px] min-w-0 w-full">
-          <ResponsiveContainer width="100%" height={550}>
-            <LineChart data={chartRows} margin={{ top: 8, right: 12, left: 8, bottom: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#4B5563' : '#E5E7EB'} />
+          <ResponsiveContainer width="100%" height={420}>
+            <ComposedChart data={chartRows} margin={{ top: 16, right: 36, left: 28, bottom: 8 }}>
+              <CartesianGrid vertical={false} stroke={darkMode ? '#374151' : '#E5E7EB'} />
               <XAxis
                 type="number"
                 dataKey="L"
@@ -3611,7 +3202,7 @@ function SlurryClearHydraulicGradeChartBlock({
                   value: language === 'en' ? 'Pipe length (m)' : '管长 (m)',
                   position: 'insideBottom',
                   offset: -12,
-                  style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12, fontStyle: 'italic' },
+                  style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12 },
                 }}
                 tick={{ fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 11 }}
                 tickFormatter={(v) => formatHydraulicLengthTick(Number(v))}
@@ -3621,9 +3212,9 @@ function SlurryClearHydraulicGradeChartBlock({
                 label={{
                   value: language === 'en' ? 'Elevation (m)' : '高程 (m)',
                   angle: -90,
-                  position: 'insideLeft',
-                  offset: 2,
-                  style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12, fontStyle: 'italic' },
+                  position: 'left',
+                  offset: 4,
+                  style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12 },
                 }}
                 tick={{ fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 11 }}
                 tickFormatter={(v) => formatHydraulicHeadTick(Number(v), yMin, yMax)}
@@ -3712,6 +3303,20 @@ function SlurryClearHydraulicGradeChartBlock({
                   )
                 }}
               />
+              {terrainDrawOk ? (
+                <Area
+                  type="linear"
+                  dataKey="terrainZ"
+                  stroke={TERRAIN_EXPORT_LINE}
+                  fill={TERRAIN_EXPORT_LINE}
+                  fillOpacity={0.16}
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                  hide={!showTerrainLine}
+                  isAnimationActive={false}
+                />
+              ) : null}
               <Line
                 type="linear"
                 dataKey="headSlurryDisplay"
@@ -3722,7 +3327,20 @@ function SlurryClearHydraulicGradeChartBlock({
                 connectNulls
                 hide={!showSlurry}
                 isAnimationActive={false}
-              />
+              >
+                <LabelList
+                  dataKey="headSlurryDisplay"
+                  content={(entry) => {
+                    const point = entry as { index?: number; x?: number; y?: number }
+                    if (point.index !== chartRows.length - 1 || point.x == null || point.y == null) return null
+                    return (
+                      <text x={point.x - 6} y={point.y - 8} textAnchor="end" fill={SLURRY_HYDRAULIC_LINE} fontSize={12}>
+                        {language === 'en' ? 'Slurry' : '浆体'}
+                      </text>
+                    )
+                  }}
+                />
+              </Line>
               {clearOk ? (
                 <Line
                   type="linear"
@@ -3734,20 +3352,20 @@ function SlurryClearHydraulicGradeChartBlock({
                   connectNulls
                   hide={!showClear}
                   isAnimationActive={false}
-                />
-              ) : null}
-              {terrainDrawOk ? (
-                <Line
-                  type="linear"
-                  dataKey="terrainZ"
-                  name="地形线"
-                  stroke={TERRAIN_EXPORT_LINE}
-                  strokeWidth={2.5}
-                  dot={false}
-                  connectNulls
-                  hide={!showTerrainLine}
-                  isAnimationActive={false}
-                />
+                >
+                  <LabelList
+                    dataKey="headClear"
+                    content={(entry) => {
+                      const point = entry as { index?: number; x?: number; y?: number }
+                      if (point.index !== chartRows.length - 1 || point.x == null || point.y == null) return null
+                      return (
+                        <text x={point.x - 6} y={point.y + 14} textAnchor="end" fill={CLEAR_HYDRAULIC_LINE} fontSize={12}>
+                          {language === 'en' ? 'Clear water' : '清水'}
+                        </text>
+                      )
+                    }}
+                  />
+                </Line>
               ) : null}
               {terrainDrawOk ? (
                 <Line
@@ -3760,9 +3378,22 @@ function SlurryClearHydraulicGradeChartBlock({
                   connectNulls
                   hide={!showMaxPressLine}
                   isAnimationActive={false}
-                />
+                >
+                  <LabelList
+                    dataKey="maxPressZ"
+                    content={(entry) => {
+                      const point = entry as { index?: number; x?: number; y?: number }
+                      if (point.index !== chartRows.length - 1 || point.x == null || point.y == null || !showMaxPressLine) return null
+                      return (
+                        <text x={point.x - 6} y={point.y - 8} textAnchor="end" fill={MAX_PRESS_HYDRAULIC_LINE} fontSize={12}>
+                          {language === 'en' ? 'Allowable' : '允许压力'}
+                        </text>
+                      )
+                    }}
+                  />
+                </Line>
               ) : null}
-            </LineChart>
+            </ComposedChart>
           </ResponsiveContainer>
         </div>
         <div
@@ -3771,8 +3402,8 @@ function SlurryClearHydraulicGradeChartBlock({
           }`}
         >
           <label
-            className={`flex cursor-pointer items-center gap-2 text-sm ${
-              darkMode ? 'text-gray-300' : 'text-gray-700'
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1 text-sm ${
+              darkMode ? 'border-gray-600 text-gray-200' : 'border-gray-200 bg-gray-50 text-gray-700'
             }`}
           >
             <input
@@ -3795,8 +3426,8 @@ function SlurryClearHydraulicGradeChartBlock({
             {language === 'en' ? 'Slurry hydraulic grade' : '浆体水力坡度线'}
           </label>
           <label
-            className={`flex cursor-pointer items-center gap-2 text-sm ${
-              darkMode ? 'text-gray-300' : 'text-gray-700'
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1 text-sm ${
+              darkMode ? 'border-gray-600 text-gray-200' : 'border-gray-200 bg-gray-50 text-gray-700'
             }`}
           >
             <input
@@ -4321,7 +3952,7 @@ function ClearWaterHydraulicGradeChartBlock({
   if (chartData.length === 0) return null
 
   return (
-    <div className={`rounded-xl border-2 p-5 mt-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+    <div className={`mt-5 rounded-xl border p-5 shadow-card ${darkMode ? 'border-gray-700 bg-gray-800' : 'border-gray-200 bg-white'}`}>
       <div className="flex items-center justify-between mb-3">
         <div className={`text-lg font-semibold ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>水力坡度线</div>
         <button
@@ -4390,9 +4021,9 @@ function ClearWaterHydraulicGradeChartBlock({
       </details>
 
       <div id="clear-hydraulic-grade-chart" className="min-h-[380px] w-full">
-        <ResponsiveContainer width="100%" height={550}>
-          <LineChart data={chartData} margin={{ top: 8, right: 20, left: 8, bottom: 20 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#4B5563' : '#E5E7EB'} />
+        <ResponsiveContainer width="100%" height={420}>
+          <LineChart data={chartData} margin={{ top: 16, right: 36, left: 28, bottom: 8 }}>
+            <CartesianGrid vertical={false} stroke={darkMode ? '#374151' : '#E5E7EB'} />
             <XAxis
               type="number"
               dataKey="L"
@@ -4403,7 +4034,7 @@ function ClearWaterHydraulicGradeChartBlock({
                 value: '管长 (m)',
                 position: 'insideBottom',
                 offset: -12,
-                style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12, fontStyle: 'italic' },
+                style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12 },
               }}
               tick={{ fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 11 }}
               tickFormatter={(v) => formatHydraulicLengthTick(Number(v))}
@@ -4413,9 +4044,9 @@ function ClearWaterHydraulicGradeChartBlock({
               label={{
                 value: '高程 (m)',
                 angle: -90,
-                position: 'insideLeft',
-                offset: 2,
-                style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12, fontStyle: 'italic' },
+                position: 'left',
+                offset: 4,
+                style: { fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 12 },
               }}
               tick={{ fill: darkMode ? '#9CA3AF' : '#6B7280', fontSize: 11 }}
               tickFormatter={(v) => formatHydraulicHeadTick(Number(v), yMin, yMax)}
@@ -4454,7 +4085,20 @@ function ClearWaterHydraulicGradeChartBlock({
               dot={false}
               connectNulls
               isAnimationActive={false}
-            />
+            >
+              <LabelList
+                dataKey="headClear"
+                content={(entry) => {
+                  const point = entry as { index?: number; x?: number; y?: number }
+                  if (point.index !== chartData.length - 1 || point.x == null || point.y == null) return null
+                  return (
+                    <text x={point.x - 6} y={point.y - 8} textAnchor="end" fill={CLEAR_HYDRAULIC_LINE} fontSize={12}>
+                      清水
+                    </text>
+                  )
+                }}
+              />
+            </Line>
           </LineChart>
         </ResponsiveContainer>
       </div>
@@ -4754,7 +4398,31 @@ export default function MainContent({
   const darcyEpsilon = formulaParameters['darcy_friction']?.['epsilon']
   
   const [loading, setLoading] = useState(false)
+  const [calcOwner, setCalcOwner] = useState<string | null>(null)
+  const [calcProgress, setCalcProgress] = useState<ProgressSnapshot | null>(null)
+  const calcProgressRef = useRef<ReturnType<typeof startPerceivedProgress> | null>(null)
   const [exporting, setExporting] = useState(false)
+  const calcStages = (middle: string) =>
+    language === 'en' ? ['Check inputs', middle, 'Summarize'] : ['校核输入', middle, '汇总结果']
+  const beginCalcProgress = (owner: string, stages: string[]) => {
+    calcProgressRef.current?.cancel()
+    setCalcOwner(owner)
+    setCalcProgress({ label: stages[0] ?? '计算中', pct: 0 })
+    calcProgressRef.current = startPerceivedProgress(stages, setCalcProgress)
+  }
+  const abortCalcProgress = () => {
+    calcProgressRef.current?.cancel()
+    calcProgressRef.current = null
+    setCalcOwner(null)
+    setCalcProgress(null)
+  }
+  const endCalcProgress = async () => {
+    const handle = calcProgressRef.current
+    calcProgressRef.current = null
+    if (handle) await handle.finish()
+    setCalcOwner(null)
+    setCalcProgress(null)
+  }
   // 锁定临界流速功能
   const [autoCalculateRef, setAutoCalculateRef] = useState<boolean>(false) // 是否自动计算（锁定后参数改变时）
   const [selectedCase, setSelectedCase] = useState<number | null>(null) // 选中的案例分析
@@ -4776,6 +4444,15 @@ export default function MainContent({
   const [clearWaterTotalHeadIwSuggestOpen, setClearWaterTotalHeadIwSuggestOpen] = useState(false)
   /** 缩径消能 λ_d：引用已计算达西摩阻系数下拉 */
   const [slurryDissipationLambdaSuggestOpen, setSlurryDissipationLambdaSuggestOpen] = useState(false)
+  const pkSuggestAnchorRef = useRef<HTMLDivElement>(null)
+  const slurryIkAnchorRef = useRef<HTMLDivElement>(null)
+  const clearIwAnchorRef = useRef<HTMLDivElement>(null)
+  const sigmaHsAnchorRef = useRef<HTMLDivElement>(null)
+  const centrifugalRhoKAnchorRef = useRef<HTMLDivElement>(null)
+  const dissipationLambdaAnchorRef = useRef<HTMLDivElement>(null)
+  const frictionRhoKAnchorRef = useRef<HTMLDivElement>(null)
+  const frictionLambdaAnchorRef = useRef<HTMLDivElement>(null)
+  const accelLAnchorRef = useRef<HTMLDivElement>(null)
 
   // 浆体摩阻工作流步骤1：ρ_s（清水密度）默认显示为 1
   useEffect(() => {
@@ -4908,7 +4585,7 @@ export default function MainContent({
   // 与公式计算页一致：主栏用 w-full 对齐侧栏边界，勿用 100vw（与侧栏不同步会产生错位/假边距）
   const mainScrollClassName = `flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden ${darkMode ? 'bg-gray-800' : 'bg-gray-50'}`
   const contentWrapperClassName = 'w-full max-w-[1440px] mx-auto box-border px-6 py-6'
-  const mainPanelCardClassName = `rounded-lg shadow-sm border p-5 mb-5 ${darkMode ? 'bg-gray-700 border-gray-600' : 'bg-white border-gray-200'}`
+  const mainPanelCardClassName = `rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`
   const renderAppHeader = () => (
     <div className="mb-6">
       <h1 className={`text-2xl font-bold tracking-wide mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
@@ -5573,299 +5250,15 @@ export default function MainContent({
     }
   }
 
-  const renderFlowAnimation = (animationType: string, statusColor: string, size: 'small' | 'full') => {
-    const isSmallSettlingPreview = size === 'small' && (animationType === 'settle-20' || animationType === 'settle-10-flow')
-    const isSmallMediumSettle = size === 'small' && animationType === 'settle-20'
-    const boxBase =
-      size === 'full'
-        ? 'w-full h-[60vh] sm:h-[70vh] rounded-xl border-2 relative overflow-hidden'
-        : `w-full ${isSmallSettlingPreview ? 'h-28' : 'h-24'} rounded border-2 relative overflow-hidden`
-
-    const borderCls =
-      animationType === 'settle-30'
-        ? 'border-red-500'
-        : animationType === 'settle-20'
-        ? 'border-orange-400'
-        : animationType === 'settle-10-flow'
-        ? 'border-yellow-400'
-        : animationType === 'still-flow'
-        ? 'border-blue-400'
-        : 'border-green-500'
-
-    const bgCls =
-      animationType === 'settle-30'
-        ? 'bg-red-50'
-        : animationType === 'settle-20'
-        ? 'bg-orange-50'
-        : animationType === 'settle-10-flow'
-        ? 'bg-yellow-50'
-        : animationType === 'still-flow'
-        ? 'bg-blue-50'
-        : 'bg-green-50'
-
-    const label = criticalVelocityAnimStatusLabel(animationType, language)
-
-    const scale = size === 'full' ? 1.8 : isSmallSettlingPreview ? 1.3 : 1.14
-    const speedScale = size === 'full' ? 1.28 : isSmallSettlingPreview ? 1.14 : 1
-    const isSevereSettle = animationType === 'settle-30'
-    const isCritical = animationType === 'still-flow'
-    const isFast = animationType !== 'settle-30' && animationType !== 'settle-20' && animationType !== 'settle-10-flow' && animationType !== 'still-flow' && animationType !== 'medium-flow'
-    const particleCount = size === 'full'
-      ? isCritical
-        ? 156
-        : isFast
-          ? 168
-          : 158
-      : isCritical
-        ? 118
-        : isFast
-          ? 124
-          : 116
-    const settlingMovingCount = size === 'full'
-      ? isSevereSettle
-        ? 34
-        : animationType === 'settle-20'
-          ? 58
-          : 82
-      : isSevereSettle
-        ? 24
-        : animationType === 'settle-20'
-          ? 96
-          : 38
-    const settledCount = size === 'full'
-      ? isSevereSettle
-        ? 240
-        : animationType === 'settle-20'
-          ? 210
-          : 176
-      : isSevereSettle
-        ? 160
-        : animationType === 'settle-20'
-          ? 132
-          : 236
-    const pseudo = (i: number, salt: number) => {
-      const x = Math.sin((i + 1) * (salt + 12.9898)) * 43758.5453
-      return x - Math.floor(x)
-    }
-    const particleMeta = (i: number, mode: 'settle' | 'critical' | 'flow') => {
-      const diameter = (2.1 + pseudo(i, 1) * 4.2) * scale
-      const left =
-        mode === 'flow'
-          ? -18 + pseudo(i, 2) * 36
-          : mode === 'critical'
-            ? 4 + pseudo(i, 2) * 92
-            : 2 + pseudo(i, 2) * 96
-      const top =
-        mode === 'settle'
-          ? isSevereSettle
-            ? 54 + pseudo(i, 3) * 28
-            : animationType === 'settle-20'
-              ? isSmallMediumSettle
-                ? 6 + pseudo(i, 3) * 72
-                : 34 + pseudo(i, 3) * 42
-              : size === 'small' && animationType === 'settle-10-flow'
-                ? 46 + pseudo(i, 3) * 28
-                : 6 + pseudo(i, 3) * 72
-          : mode === 'critical'
-            ? 10 + pseudo(i, 3) * 74
-            : 7 + pseudo(i, 3) * 78
-      const driftX =
-        mode === 'critical'
-          ? (0.15 + pseudo(i, 4) * 0.85) * 52 * scale
-          : mode === 'settle'
-            ? (pseudo(i, 4) - 0.5) * (isSevereSettle ? 18 : 34) * scale
-            : (pseudo(i, 4) - 0.5) * 42 * scale
-      const driftY =
-        mode === 'critical'
-          ? (pseudo(i, 5) - 0.5) * 42 * scale
-          : (pseudo(i, 5) - 0.5) * (mode === 'settle' ? 18 : 34) * scale
-      const fallY =
-        mode === 'settle'
-          ? (isSevereSettle
-            ? 22 + pseudo(i, 6) * 42
-            : isSmallMediumSettle
-              ? 58 + pseudo(i, 6) * 76
-              : size === 'small' && animationType === 'settle-10-flow'
-                ? 18 + pseudo(i, 6) * 40
-              : 42 + pseudo(i, 6) * 64) * scale
-          : (46 + pseudo(i, 6) * 60) * scale
-      const duration = (
-        mode === 'settle'
-          ? isSevereSettle
-            ? 9.2 + pseudo(i, 7) * 5.2
-            : animationType === 'settle-20'
-              ? isSmallMediumSettle
-                ? 4.2 + pseudo(i, 7) * 2.6
-                : 6.8 + pseudo(i, 7) * 4.1
-              : size === 'small' && animationType === 'settle-10-flow'
-                ? 11.5 + pseudo(i, 7) * 7.0
-                : 5.6 + pseudo(i, 7) * 3.6
-          : mode === 'critical'
-            ? 6.6 + pseudo(i, 7) * 4.8
-            : isFast
-              ? 5.4 + pseudo(i, 7) * 3.0
-              : 4.2 + pseudo(i, 7) * 2.6
-      ) * speedScale
-      const delay = -pseudo(i, 8) * duration
-      const opacity = 0.55 + pseudo(i, 9) * 0.42
-      return { diameter, left, top, driftX, driftY, fallY, duration, delay, opacity }
-    }
-    const particleColor = darkMode ? 'rgba(30, 64, 175, 0.92)' : 'rgba(30, 64, 175, 0.9)'
-    const renderMovingParticles = (mode: 'settle' | 'critical' | 'flow') =>
-      Array.from({ length: mode === 'settle' ? settlingMovingCount : particleCount }).map((_, i) => {
-        const p = particleMeta(i, mode)
-        const animationName =
-          mode === 'settle'
-            ? 'particle-random-settle'
-            : mode === 'critical'
-              ? 'particle-critical-drift'
-              : 'particle-random-flow'
-        const style = {
-          width: `${p.diameter}px`,
-          height: `${p.diameter}px`,
-          left: `${p.left}%`,
-          top: `${p.top}%`,
-          opacity: p.opacity,
-          animation: `${animationName} ${p.duration}s ease-in-out infinite`,
-          animationDelay: `${p.delay}s`,
-          '--particle-drift-x': `${p.driftX}px`,
-          '--particle-drift-y': `${p.driftY}px`,
-          '--particle-fall-y': `${p.fallY}px`,
-        } as CSSProperties
-        return (
-          <div
-            key={`${mode}-${i}`}
-            className="absolute rounded-full shadow-[0_0_5px_rgba(30,64,175,0.22)]"
-            style={{ ...style, backgroundColor: particleColor }}
-          />
-        )
-      })
-    const renderSettledBedParticles = (bedHeightPct: number) =>
-      Array.from({ length: settledCount }).map((_, i) => {
-        const diameter = (2.4 + pseudo(i, 21) * 5.2) * scale * (size === 'full' ? 1 : 1.14)
-        const left = 0.5 + pseudo(i, 22) * 99
-        const bottom = pseudo(i, 23) ** 1.45 * Math.max(8, bedHeightPct - 1)
-        return (
-          <div
-            key={`bed-${i}`}
-            className="absolute rounded-full z-20"
-            style={{
-              width: `${diameter}px`,
-              height: `${diameter}px`,
-              left: `${left}%`,
-              bottom: `${bottom}%`,
-              backgroundColor: darkMode ? 'rgba(146, 64, 14, 0.95)' : 'rgba(146, 64, 14, 0.92)',
-              opacity: 0.55 + pseudo(i, 24) * 0.4,
-              boxShadow: '0 0 4px rgba(120, 53, 15, 0.24)',
-            }}
-          />
-        )
-      })
-    const renderFlowStreaks = (speed: 'slow' | 'medium' | 'fast' | 'vertical') => {
-      const count = size === 'full' ? 20 : isSmallSettlingPreview && speed === 'vertical' ? 16 : 12
-      return Array.from({ length: count }).map((_, i) => {
-        const horizontal = speed !== 'vertical'
-        const duration = (
-          speed === 'fast'
-            ? 5.8 + pseudo(i, 31) * 2.2
-            : speed === 'medium'
-              ? 4.6 + pseudo(i, 31) * 1.9
-              : speed === 'vertical'
-                ? 5.2 + pseudo(i, 31) * 2.1
-                : 7.2 + pseudo(i, 31) * 3.0
-        ) * speedScale
-        return (
-          <div
-            key={`streak-${speed}-${i}`}
-            className={`absolute rounded-full ${horizontal ? 'h-[2px] w-1/4' : 'h-1/3 w-[2px]'}`}
-            style={{
-              left: horizontal ? `${pseudo(i, 32) * 100}%` : `${8 + pseudo(i, 32) * 84}%`,
-              top: horizontal ? `${8 + pseudo(i, 33) * 84}%` : `${pseudo(i, 33) * 100}%`,
-              opacity: 0.15 + pseudo(i, 34) * 0.18,
-              backgroundColor: speed === 'vertical' ? 'rgba(180, 83, 9, 0.45)' : 'rgba(255, 255, 255, 0.65)',
-              animation: `${horizontal ? 'flow-horizontal' : 'flow-vertical'} ${duration}s linear infinite`,
-              animationDelay: `${-pseudo(i, 35) * duration}s`,
-            }}
-          />
-        )
-      })
-    }
-
-    return (
-      <div className="flex flex-col items-center w-full">
-        <div className={`${boxBase} ${bgCls} ${borderCls}`}>
-          <div className="absolute inset-0">
-            {animationType === 'settle-30' ? (
-              <>
-                <div className="absolute inset-0 bg-gradient-to-b from-red-400 via-red-500 to-red-600 z-0"></div>
-                <div
-                  className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500 z-10"
-                  style={{ height: '30%', opacity: 0.7 }}
-                ></div>
-                {renderSettledBedParticles(30)}
-                {renderMovingParticles('settle')}
-              </>
-            ) : animationType === 'settle-20' ? (
-              <>
-                <div
-                  className="absolute inset-0 bg-gradient-to-b from-orange-200 via-orange-300 to-orange-400"
-                  style={{
-                    animation: `flow-vertical ${size === 'full' ? 8 : size === 'small' ? 8.1 : 6.2}s linear infinite`,
-                    backgroundSize: '100% 200%',
-                  }}
-                ></div>
-                <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500" style={{ height: '20%' }}></div>
-                {renderFlowStreaks('vertical')}
-                {renderSettledBedParticles(20)}
-                {renderMovingParticles('settle')}
-              </>
-            ) : animationType === 'settle-10-flow' ? (
-              <>
-                <div
-                  className="absolute inset-0 bg-gradient-to-b from-yellow-200 via-yellow-300 to-yellow-200"
-                  style={{
-                    animation: `flow-vertical ${size === 'full' ? 8.8 : size === 'small' ? 7.4 : 6.8}s linear infinite`,
-                    backgroundSize: '100% 200%',
-                  }}
-                ></div>
-                <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500" style={{ height: '10%' }}></div>
-                {renderFlowStreaks('vertical')}
-                {renderSettledBedParticles(10)}
-                {renderMovingParticles('settle')}
-              </>
-            ) : animationType === 'still-flow' ? (
-              <>
-                <div className="absolute inset-0 bg-gradient-to-b from-blue-300 via-blue-400 to-blue-300"></div>
-                {renderFlowStreaks('slow')}
-                {renderMovingParticles('critical')}
-              </>
-            ) : animationType === 'medium-flow' ? (
-              <>
-                {/* 正常流动：液体整体由左向右流动 */}
-                <div
-                  className="absolute inset-0 bg-gradient-to-r from-green-300 via-green-400 to-green-300"
-                  style={{ animation: `flow-horizontal ${size === 'full' ? 7.2 : 5.4}s linear infinite`, backgroundSize: '200% 100%' }}
-                ></div>
-                {renderFlowStreaks('medium')}
-                {renderMovingParticles('flow')}
-              </>
-            ) : (
-              <>
-                {/* 快速流动：液体更快由左向右流动 */}
-                <div
-                  className="absolute inset-0 bg-gradient-to-r from-green-300 via-green-400 to-green-300"
-                  style={{ animation: `flow-horizontal ${size === 'full' ? 9 : 6.8}s linear infinite`, backgroundSize: '200% 100%' }}
-                ></div>
-                {renderFlowStreaks('fast')}
-                {renderMovingParticles('flow')}
-              </>
-            )}
-          </div>
-        </div>
-        <span className={`text-xs font-medium ${statusColor} mt-2`}>{label}</span>
-      </div>
-    )
-  }
+  const renderFlowAnimation = (animationType: string, statusColor: string, size: 'small' | 'full') => (
+    <PipeRegimeAnimation
+      animationType={animationType}
+      size={size}
+      darkMode={darkMode}
+      label={criticalVelocityAnimStatusLabel(animationType, language)}
+      labelClassName={statusColor}
+    />
+  )
 
   // 下载更新（主进程以 { error } 返回错误而非抛错，需显式判断）
   const handleDownloadUpdate = async () => {
@@ -6097,7 +5490,9 @@ export default function MainContent({
     if (!centrifugalEtaJSelectOpen) return
     const onDown = (e: MouseEvent) => {
       const el = centrifugalEtaJSelectRef.current
-      if (el && !el.contains(e.target as Node)) setCentrifugalEtaJSelectOpen(false)
+      const target = e.target as Node
+      if (target instanceof Element && target.closest('[data-overlay-root]')) return
+      if (el && !el.contains(target)) setCentrifugalEtaJSelectOpen(false)
     }
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
@@ -6613,7 +6008,15 @@ export default function MainContent({
     }
 
     const r6 = (x: number) => Math.round(x * 1e6) / 1e6
+    const frictionMiddle: Record<string, string> = {
+      density_mixing: language === 'en' ? 'Slurry density' : '计算浆体密度',
+      darcy_friction_step1_rho1: language === 'en' ? 'Mixture density' : '计算混合物密度',
+      darcy_friction_step2_re: language === 'en' ? 'Reynolds number' : '计算雷诺数',
+      darcy_friction_step3_lambda: language === 'en' ? 'Darcy factor' : '计算摩阻系数',
+      slurry_friction_loss: language === 'en' ? 'Hydraulic gradient' : '计算水力坡降',
+    }
     setLoading(true)
+    beginCalcProgress(`friction-${subId}`, calcStages(frictionMiddle[subId] ?? (language === 'en' ? 'Apply formula' : '代入公式')))
     try {
       const response = await apiClient.post(
         `${API_BASE_URL}/calculate`,
@@ -6742,11 +6145,13 @@ export default function MainContent({
         })
       }
     } catch (e: any) {
+      abortCalcProgress()
       if (subId === 'slurry_friction_loss') {
         updateResult({ success: false, error: e.response?.data?.error || '计算失败' })
       }
       await showAppAlert('计算失败', e.response?.data?.error || '请检查输入参数')
     } finally {
+      await endCalcProgress()
       setLoading(false)
     }
   }
@@ -6900,6 +6305,20 @@ export default function MainContent({
       else formulaIdPayload = 'pseudo_cca_step_ratio_i'
 
       setPseudoCcaStepBusyKey(bust)
+      beginCalcProgress(
+        `pseudo-${bust}`,
+        calcStages(
+          step === 'rho'
+            ? language === 'en' ? 'Mixture density' : '计算浆体密度'
+            : step === 're'
+              ? language === 'en' ? 'Reynolds number' : '计算雷诺数'
+              : step === 'fl'
+                ? language === 'en' ? 'Friction factor' : '计算摩阻系数'
+                : step === 'u'
+                  ? language === 'en' ? 'Friction velocity' : '计算摩阻流速'
+                  : language === 'en' ? 'Concentration ratio' : '计算相对浓度',
+        ),
+      )
       const response = await apiClient.post(
         `${API_BASE_URL}/calculate`,
         { formula_id: formulaIdPayload, parameters: paramsPayload },
@@ -6907,6 +6326,7 @@ export default function MainContent({
       )
       const data = response.data as CalculationResult
       if (!data.success) {
+        abortCalcProgress()
         await fail(data.error || '计算失败')
         return
       }
@@ -6950,8 +6370,10 @@ export default function MainContent({
         })
       }
     } catch (e: any) {
+      abortCalcProgress()
       await fail(e.response?.data?.error || String(e.message || '网络或计算异常'))
     } finally {
+      await endCalcProgress()
       setPseudoCcaStepBusyKey(null)
     }
   }
@@ -6982,7 +6404,10 @@ export default function MainContent({
     return null
   }
 
-  const runOrificeWorkflowStep = async (step: 1 | 2 | 3): Promise<CalculationResult | null> => {
+  const runOrificeWorkflowStep = async (
+    step: 1 | 2 | 3,
+    owner = step === 3 ? 'footer' : `orifice-${step}`,
+  ): Promise<CalculationResult | null> => {
     const err = validateOrificeSubStep(step)
     if (err) {
       await showAppAlert('参数校验', err)
@@ -7002,6 +6427,16 @@ export default function MainContent({
       validParameters.Q = p.Q as number
     }
     setLoading(true)
+    beginCalcProgress(
+      owner,
+      calcStages(
+        step === 1
+          ? language === 'en' ? 'Diameter ratio' : '计算孔径比'
+          : step === 2
+            ? language === 'en' ? 'Loss coefficient' : '计算阻力系数'
+            : language === 'en' ? 'Head loss' : '计算消能水头',
+      ),
+    )
     try {
       const response = await apiClient.post(
         `${API_BASE_URL}/calculate`,
@@ -7051,12 +6486,14 @@ export default function MainContent({
       }
       return data
     } catch (e: any) {
+      abortCalcProgress()
       await showAppAlert('计算失败', e.response?.data?.error || '请检查输入参数')
       if (step === 3) {
         updateResult({ success: false, error: e.response?.data?.error || '计算失败' })
       }
       return null
     } finally {
+      await endCalcProgress()
       setLoading(false)
     }
   }
@@ -8741,6 +8178,7 @@ export default function MainContent({
       // 步骤1：只算浆体体积流量 Q_K（m³/h），不传 dp/beta 以防后端连算步骤2、3
       if (!formula) return
       setLoading(true)
+      beginCalcProgress('kronodze-1', calcStages(language === 'en' ? 'Slurry flow' : '计算浆体流量'))
       try {
         const step1Params: Record<string, number> = {}
         for (const key of ['W', 'rho_g', 'rho_s', 'C_w'] as const) {
@@ -8753,8 +8191,10 @@ export default function MainContent({
         }, { timeout: API_TIMEOUT })
         updateResult(response.data)
       } catch (error: any) {
+        abortCalcProgress()
         await showAppAlert('计算失败', error.response?.data?.error || '请检查输入参数后重试。')
       } finally {
+        await endCalcProgress()
         setLoading(false)
       }
       updateKronodzeStep2Ready(false)
@@ -8765,7 +8205,10 @@ export default function MainContent({
     }
 
     // 步骤2：传全部参数（含 dp、beta），后端算到步骤 B
-    const calcResult = await handleCalculate(false, true, true)
+    const calcResult = await handleCalculate(false, true, true, {
+      owner: 'kronodze-2',
+      stages: calcStages(language === 'en' ? 'Critical diameter' : '计算临界管径'),
+    })
     const hasStep2Result = calcResult?.success && calcResult.result?.intermediate?.step_B_DL_mm != null
     updateKronodzeStep2Ready(Boolean(hasStep2Result))
     updateKronodzeStep3Visible(false)
@@ -8789,13 +8232,20 @@ export default function MainContent({
     updateKronodzeStep3Visible(Boolean(hasStep3Result))
   }
 
-  const handleSlurryDissipationStepCalculate = async (step: 1 | 2) => {
+  const handleSlurryDissipationStepCalculate = async (step: 1 | 2, owner = `dissipation-${step}`) => {
     const validationError = validateSlurryDissipationStep(step)
     if (validationError) {
       await showAppAlert('参数校验', validationError)
       return
     }
-    const calcResult = await handleCalculate(false, true, true)
+    const calcResult = await handleCalculate(false, true, true, {
+      owner,
+      stages: calcStages(
+        step === 1
+          ? language === 'en' ? 'Reducer coefficient' : '计算缩径系数'
+          : language === 'en' ? 'Head loss' : '计算消能水头',
+      ),
+    })
     if (!formula || step !== 1 || !calcResult?.success) return
     const kqlRaw = calcResult.result?.K_QL ?? calcResult.result?.intermediate?.step_1_kql
     if (kqlRaw == null || !Number.isFinite(Number(kqlRaw))) return
@@ -8868,6 +8318,16 @@ export default function MainContent({
     }
     if (!formula || formula.id !== 'centrifugal_pump_total_head') return
     setLoading(true)
+    beginCalcProgress(
+      step === 3 ? 'footer' : `centrifugal-${step}`,
+      calcStages(
+        step === 1
+          ? language === 'en' ? 'Head reduction' : '计算扬程降低率'
+          : step === 2
+            ? language === 'en' ? 'Pump head' : '计算泵扬程'
+            : language === 'en' ? 'Motor power' : '计算电机功率',
+      ),
+    )
     try {
       const validParameters: Record<string, number> = {}
       for (const [key, value] of Object.entries(parameters)) {
@@ -8919,11 +8379,13 @@ export default function MainContent({
         }))
       }
     } catch (error: any) {
+      abortCalcProgress()
       updateResult({
         success: false,
         error: error.response?.data?.error || '计算失败，请检查输入参数',
       })
     } finally {
+      await endCalcProgress()
       setLoading(false)
     }
   }
@@ -8936,6 +8398,14 @@ export default function MainContent({
     }
     if (!formula || formula.id !== 'positive_displacement_pump_outlet_pressure') return
     setLoading(true)
+    beginCalcProgress(
+      step === 2 ? 'footer' : 'pd-1',
+      calcStages(
+        step === 1
+          ? language === 'en' ? 'Pump head' : '计算泵扬程'
+          : language === 'en' ? 'Motor power' : '计算电机功率',
+      ),
+    )
     try {
       const validParameters: Record<string, number> = {}
       for (const [key, value] of Object.entries(parameters)) {
@@ -8969,11 +8439,13 @@ export default function MainContent({
         }))
       }
     } catch (error: any) {
+      abortCalcProgress()
       updateResult({
         success: false,
         error: error.response?.data?.error || '计算失败，请检查输入参数',
       })
     } finally {
+      await endCalcProgress()
       setLoading(false)
     }
   }
@@ -8981,7 +8453,8 @@ export default function MainContent({
   const handleCalculate = async (
     isAutoCalculate: boolean = false,
     skipValidation: boolean = false,
-    preserveResultOnError: boolean = false
+    preserveResultOnError: boolean = false,
+    progress?: { owner: string; stages: string[] },
   ): Promise<CalculationResult | null> => {
     if (!formula) return null
 
@@ -8996,7 +8469,7 @@ export default function MainContent({
           return null
         }
       }
-      return await runOrificeWorkflowStep(3)
+      return await runOrificeWorkflowStep(3, progress?.owner ?? 'footer')
     }
 
     // 消能界面一律请求 slurry_dissipation，防止公式对象 id 异常时误走加速流
@@ -9019,6 +8492,19 @@ export default function MainContent({
     // 如果是自动计算，不显示loading状态
     if (!isAutoCalculate) {
       setLoading(true)
+      const middle =
+        formula.id === 'pseudo_homogeneous_flow_judgment'
+          ? language === 'en' ? 'Classify regime' : '判别流态'
+          : formula.id === 'kronodze_pressure'
+            ? language === 'en' ? 'Critical velocity' : '计算临界流速'
+            : formula.id === 'slurry_total_head' || formula.id === 'clear_water_total_head'
+              ? language === 'en' ? 'Total head' : '计算总扬程'
+              : formula.id === 'clear_water_friction_loss'
+                ? language === 'en' ? 'Friction loss' : '计算摩阻'
+                : formula.id === 'slurry_accel_energy'
+                  ? language === 'en' ? 'Accelerating flow' : '计算加速流'
+                  : language === 'en' ? 'Apply formula' : '代入公式'
+      beginCalcProgress(progress?.owner ?? 'footer', progress?.stages ?? calcStages(middle))
     }
     try {
       if (formula.id === 'pseudo_homogeneous_flow_judgment') {
@@ -9073,6 +8559,7 @@ export default function MainContent({
       updateResult(calcPayload)
       return calcPayload
     } catch (error: any) {
+      if (!isAutoCalculate) abortCalcProgress()
       if (!preserveResultOnError) {
         updateResult({
           success: false,
@@ -9084,6 +8571,7 @@ export default function MainContent({
       return null
     } finally {
       if (!isAutoCalculate) {
+        await endCalcProgress()
         setLoading(false)
       }
     }
@@ -9845,7 +9333,7 @@ export default function MainContent({
                     </p>
                   ))}
               </div>
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 flex flex-wrap items-baseline gap-x-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   <span>1. 容积式泵总扬程</span>
                   <InlineMath math="P_b" />
@@ -9858,7 +9346,7 @@ export default function MainContent({
                   <BlockMath math="P_b = \frac{P_k}{K_f}" />
                 </FormulaFrame>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-                  <div className="relative min-w-0">
+                  <div className="relative min-w-0" ref={pkSuggestAnchorRef}>
                     <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                       {renderDescriptionWithMath(paramLabelFromFormula(formula.parameters, 'P_k'))}
                     </label>
@@ -9888,10 +9376,10 @@ export default function MainContent({
                           : null
                       }
                     />
-                    {pkSuggestOpen && totalHeadPkSuggestionItems.length > 0 && (
+                    <AnchoredMenu open={pkSuggestOpen && totalHeadPkSuggestionItems.length > 0} anchorRef={pkSuggestAnchorRef}>
                       <div
                         role="listbox"
-                        className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                        className={`rounded-lg border shadow-lg ${
                           darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                         }`}
                       >
@@ -9934,7 +9422,7 @@ export default function MainContent({
                           </button>
                         ))}
                       </div>
-                    )}
+                    </AnchoredMenu>
                     {totalHeadPkSuggestionItems.length === 0 && (
                       <p className={`text-xs mt-2 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                         暂无可用引用：请先在侧栏打开「浆体总扬程」或「清水总扬程」并完成一次成功计算。
@@ -9975,7 +9463,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'pd-1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {renderPrimaryResultCallout({
@@ -10007,7 +9495,7 @@ export default function MainContent({
                 })}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   2. 泵所需电机功率 <InlineMath math="N" />
                 </div>
@@ -10125,7 +9613,7 @@ export default function MainContent({
                 ))}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('1. 浆体密度 ($\\rho_k$)')}
                 </div>
@@ -10170,7 +9658,7 @@ export default function MainContent({
                     disabled={loading}
                     className="px-6 py-2 rounded-lg font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'friction-density_mixing'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['density_mixing']?.success === false && formulaResults['density_mixing']?.error && (
@@ -10211,7 +9699,7 @@ export default function MainContent({
                 })()}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('2. 混合物密度 ($\\rho_1$)')}
                 </div>
@@ -10270,7 +9758,7 @@ export default function MainContent({
                     disabled={loading}
                     className="px-6 py-2 rounded-lg font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'friction-darcy_friction_step1_rho1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['darcy_friction_step1_rho1']?.success === false &&
@@ -10315,7 +9803,7 @@ export default function MainContent({
                 })()}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('3. 计算雷诺数')}
                 </div>
@@ -10360,7 +9848,7 @@ export default function MainContent({
                     disabled={loading}
                     className="px-6 py-2 rounded-lg font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'friction-darcy_friction_step2_re'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['darcy_friction_step2_re']?.success === false && formulaResults['darcy_friction_step2_re']?.error && (
@@ -10434,7 +9922,7 @@ export default function MainContent({
                 })()}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('4. 达西摩阻系数 ($\\lambda$)')}
                 </div>
@@ -10529,7 +10017,7 @@ export default function MainContent({
                     disabled={loading}
                     className="px-6 py-2 rounded-lg font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'friction-darcy_friction_step3_lambda'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['darcy_friction_step3_lambda']?.success === false &&
@@ -10586,7 +10074,7 @@ export default function MainContent({
                 })()}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('5. 水力坡降 ($i_k$)')}
                 </div>
@@ -10635,7 +10123,7 @@ export default function MainContent({
                     disabled={loading}
                     className="px-6 py-2 rounded-lg font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'friction-slurry_friction_loss'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
 
@@ -10701,7 +10189,6 @@ export default function MainContent({
                     },
                   }))
                 }
-                const stepBusy = (st: string) => pseudoCcaStepBusyKey === `${st}-${sar}`
                 const phRows = pseudoFlowRowsByFormula[fid] ?? PSEUDO_HOMOGENEOUS_FLOW_TEMPLATE_ROWS
                 const phRow = phRows[sar] ?? PSEUDO_HOMOGENEOUS_FLOW_TEMPLATE_ROWS[0]
                 const wiNorm = normalizeCsvDecimalInput(phRow.omega ?? '')
@@ -10751,7 +10238,7 @@ export default function MainContent({
                   <>
                     {/* Step 1 · 计算浆体密度 ρ₁（式 4-8） */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                         {language === 'en'
@@ -10788,7 +10275,7 @@ export default function MainContent({
                                   '$C_{1V}$ (0–1): same expandable assist as critical-velocity $C_V$ ($C/C_A$ or volumes)'
                                 )
                               : renderDescriptionWithMath(
-                                  '$C_{1V}$（小数 0～1）：与「临界流速」模块相同，点击输入框展开「体积浓度——辅助计算」'
+                                  '$C_{1V}$（小数 0～1）：可直接填写；需要换算时点右侧箭头'
                                 )}
                           </label>
                           <CvVolumeConcentrationField
@@ -10798,7 +10285,7 @@ export default function MainContent({
                             onInputBlur={() => handleParameterBlur('Cv')}
                             placeholder={
                               language === 'en'
-                                ? 'Click input to expand volumetric-concentration assist (same as critical velocity)'
+                                ? 'Type a value, or use the arrow for the assist calculator'
                                 : CV_VOLUME_ASSIST_HINT
                             }
                             unitText="（0～1）"
@@ -10820,7 +10307,7 @@ export default function MainContent({
                           onClick={() => runPseudoCcaChainStep('rho', sar)}
                           className={calcBtnCls}
                         >
-                          {stepBusy('rho') ? '…' : language === 'en' ? 'Calculate' : '计算'}
+                          <CalcBusyLabel active={calcOwner === `pseudo-rho-${sar}`} progress={calcProgress} idle={language === 'en' ? 'Calculate' : '计算'} />
                         </button>
                       </div>
                       {renderPrimaryResultCallout({
@@ -10837,7 +10324,7 @@ export default function MainContent({
 
                     {/* Step 2 · 计算雷诺数 */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                         {language === 'en' ? '2. Calculate Reynolds number' : renderDescriptionWithMath('2. 计算雷诺数')}
@@ -10932,7 +10419,7 @@ export default function MainContent({
                           onClick={() => runPseudoCcaChainStep('re', sar)}
                           className={calcBtnCls}
                         >
-                          {stepBusy('re') ? '…' : language === 'en' ? 'Calculate' : '计算'}
+                          <CalcBusyLabel active={calcOwner === `pseudo-re-${sar}`} progress={calcProgress} idle={language === 'en' ? 'Calculate' : '计算'} />
                         </button>
                       </div>
                       {renderPrimaryResultCallout({
@@ -10949,7 +10436,7 @@ export default function MainContent({
 
                     {/* Step 3 · 刘德忠–Fanning f_L（式 4-6） */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div
                         className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}
@@ -11109,7 +10596,7 @@ export default function MainContent({
                           onClick={() => runPseudoCcaChainStep('fl', sar)}
                           className={calcBtnCls}
                         >
-                          {stepBusy('fl') ? '…' : language === 'en' ? 'Calculate' : '计算'}
+                          <CalcBusyLabel active={calcOwner === `pseudo-fl-${sar}`} progress={calcProgress} idle={language === 'en' ? 'Calculate' : '计算'} />
                         </button>
                       </div>
                       {renderPrimaryResultCallout({
@@ -11126,7 +10613,7 @@ export default function MainContent({
 
                     {/* Step 4 · 摩阻流速 U（式 4-5） */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                         {language === 'en' ? '4. Calculate friction velocity' : '4. 计算摩阻流速'}
@@ -11258,7 +10745,7 @@ export default function MainContent({
                           onClick={() => runPseudoCcaChainStep('u', sar)}
                           className={calcBtnCls}
                         >
-                          {stepBusy('u') ? '…' : language === 'en' ? 'Calculate' : '计算'}
+                          <CalcBusyLabel active={calcOwner === `pseudo-u-${sar}`} progress={calcProgress} idle={language === 'en' ? 'Calculate' : '计算'} />
                         </button>
                       </div>
                       {renderPrimaryResultCallout({
@@ -11275,7 +10762,7 @@ export default function MainContent({
 
                     {/* Step 5 · 计算相对体积浓度（式 4-4） */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                         {language === 'en' ? '5. Calculate relative volume concentration' : '5. 计算相对体积浓度'}
@@ -11470,7 +10957,7 @@ export default function MainContent({
                           onClick={() => runPseudoCcaChainStep('ratio', sar)}
                           className={calcBtnCls}
                         >
-                          {stepBusy('ratio') ? '…' : language === 'en' ? 'Calculate' : '计算'}
+                          <CalcBusyLabel active={calcOwner === `pseudo-ratio-${sar}`} progress={calcProgress} idle={language === 'en' ? 'Calculate' : '计算'} />
                         </button>
                       </div>
                       {renderPrimaryResultCallout({
@@ -11489,7 +10976,7 @@ export default function MainContent({
 
                     {/* Step 6 · 流态判断 */}
                     <div
-                      className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}
+                      className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
                     >
                       <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                         {language === 'en' ? '6. Flow regime judgment' : '6. 流态判断'}
@@ -11684,7 +11171,7 @@ export default function MainContent({
                 )
               })()}
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-3 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>计算结果</div>
                 {(() => {
                   const pseudoSumm = formulaResults['pseudo_homogeneous_summarize_ratios']
@@ -12131,7 +11618,7 @@ export default function MainContent({
                     </p>
                   ))}
               </div>
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-3 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>参数输入</div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="md:col-span-2">
@@ -12258,7 +11745,7 @@ export default function MainContent({
               {/* 浆体总扬程：完整公式页面 */}
               {formula?.id === 'slurry_total_head' ? (
                 <>
-                  <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+                  <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                     <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>浆体管道输送压力</div>
                     <div className={`mb-4 overflow-x-auto ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                       <BlockMath math="P_k = \dfrac{\rho_k g H}{1000}+\dfrac{\rho_s g\, i_k\, L}{1000}+P_j+P_n+P_z" />
@@ -12278,7 +11765,7 @@ export default function MainContent({
                         }
                         if (param.name === 'i_k') {
                           return (
-                            <div key={param.name} className="relative">
+                            <div key={param.name} className="relative" ref={slurryIkAnchorRef}>
                               <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                                 {renderDescriptionWithMath(displayParamLabelFromApi(param.label || param.name, param.unit))}
                               </label>
@@ -12303,10 +11790,10 @@ export default function MainContent({
                                   <span className={`text-sm shrink-0 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>{param.unit}</span>
                                 )}
                               </div>
-                              {slurryTotalHeadIkSuggestOpen && slurryTotalHeadIkSuggestItems.length > 0 && (
+                              <AnchoredMenu open={slurryTotalHeadIkSuggestOpen && slurryTotalHeadIkSuggestItems.length > 0} anchorRef={slurryIkAnchorRef}>
                                 <div
                                   role="listbox"
-                                  className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                                  className={`rounded-lg border shadow-lg ${
                                     darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                                   }`}
                                 >
@@ -12348,7 +11835,7 @@ export default function MainContent({
                                     </button>
                                   ))}
                                 </div>
-                              )}
+                              </AnchoredMenu>
                               {slurryTotalHeadIkSuggestItems.length === 0 && (
                                 <p className={`text-xs mt-2 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                                   暂无可用引用：请先在侧栏打开「浆体摩阻损失」并完成一次成功计算。
@@ -12359,7 +11846,7 @@ export default function MainContent({
                         }
                         if (param.name === 'i_w') {
                           return (
-                            <div key={param.name} className="relative">
+                            <div key={param.name} className="relative" ref={clearIwAnchorRef}>
                               <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                                 {renderDescriptionWithMath(displayParamLabelFromApi(param.label || param.name, param.unit))}
                               </label>
@@ -12384,10 +11871,10 @@ export default function MainContent({
                                   <span className={`text-sm shrink-0 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>{param.unit}</span>
                                 )}
                               </div>
-                              {clearWaterTotalHeadIwSuggestOpen && clearWaterTotalHeadIwSuggestItems.length > 0 && (
+                              <AnchoredMenu open={clearWaterTotalHeadIwSuggestOpen && clearWaterTotalHeadIwSuggestItems.length > 0} anchorRef={clearIwAnchorRef}>
                                 <div
                                   role="listbox"
-                                  className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                                  className={`rounded-lg border shadow-lg ${
                                     darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                                   }`}
                                 >
@@ -12429,7 +11916,7 @@ export default function MainContent({
                                     </button>
                                   ))}
                                 </div>
-                              )}
+                              </AnchoredMenu>
                               {clearWaterTotalHeadIwSuggestItems.length === 0 && (
                                 <p className={`text-xs mt-2 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                                   暂无可用引用：请先在「清水摩阻损失（海澄-威廉）」完成一次成功计算。
@@ -12577,7 +12064,7 @@ export default function MainContent({
               ) : (
                 /* 清水总扬程：独立算法，rho_k=rho_s=rho_w */
                 <>
-                  <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+                  <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                     <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>清水管道输送压力</div>
                     <div className={`mb-4 overflow-x-auto ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                       <BlockMath math="P_w = \dfrac{\rho_w\, g\, (H+i_w\, L)}{1000}+P_j+P_n+P_z" />
@@ -12700,7 +12187,7 @@ export default function MainContent({
                   ))}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   1. 扬程降低率 <InlineMath math="K_p" />
                 </div>
@@ -12748,7 +12235,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'centrifugal-1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {renderPrimaryResultCallout({
@@ -12770,7 +12257,7 @@ export default function MainContent({
                 })}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 flex flex-wrap items-baseline gap-x-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   <span>2. 主泵扬送清水的总扬程</span>
                   <InlineMath math="H_b" />
@@ -12784,7 +12271,7 @@ export default function MainContent({
                   <BlockMath math="H_b=\frac{\sum H_s}{K_p\,K_m}" />
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-                  <div className="relative md:col-span-2">
+                  <div className="relative md:col-span-2" ref={sigmaHsAnchorRef}>
                     <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}>
                       {renderDescriptionWithMath(paramLabelFromFormula(formula.parameters, 'Sigma_H_s'))}
                     </label>
@@ -12823,10 +12310,10 @@ export default function MainContent({
                         </span>
                       )}
                     </div>
-                    {centrifugalSigmaHsSuggestOpen && centrifugalClearWaterSigmaHsItems.length > 0 && (
+                    <AnchoredMenu open={centrifugalSigmaHsSuggestOpen && centrifugalClearWaterSigmaHsItems.length > 0} anchorRef={sigmaHsAnchorRef}>
                       <div
                         role="listbox"
-                        className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                        className={`rounded-lg border shadow-lg ${
                           darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                         }`}
                       >
@@ -12872,7 +12359,7 @@ export default function MainContent({
                           </button>
                         ))}
                       </div>
-                    )}
+                    </AnchoredMenu>
                   </div>
                   {(['K_p', 'K_m'] as const).map((name) => {
                     const unit = paramUnitDisplaySuffix(formula.parameters, name)
@@ -12921,7 +12408,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'centrifugal-2'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {renderPrimaryResultCallout({
@@ -12977,7 +12464,7 @@ export default function MainContent({
                 })()}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   3. 泵所需电机功率 <InlineMath math="N" />
                 </div>
@@ -13057,7 +12544,7 @@ export default function MainContent({
                     return (
                       <>
                         {field('K_1')}
-                        <div className="relative min-w-0">
+                        <div className="relative min-w-0" ref={centrifugalRhoKAnchorRef}>
                           <label
                             className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-200' : 'text-gray-700'}`}
                           >
@@ -13094,10 +12581,10 @@ export default function MainContent({
                               </span>
                             )}
                           </div>
-                          {centrifugalRhoKSuggestOpen && centrifugalRhoKSuggestItems.length > 0 && (
+                          <AnchoredMenu open={centrifugalRhoKSuggestOpen && centrifugalRhoKSuggestItems.length > 0} anchorRef={centrifugalRhoKAnchorRef}>
                             <div
                               role="listbox"
-                              className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                              className={`rounded-lg border shadow-lg ${
                                 darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                               }`}
                             >
@@ -13142,7 +12629,7 @@ export default function MainContent({
                                 </button>
                               ))}
                             </div>
-                          )}
+                          </AnchoredMenu>
                         </div>
                         {field('g')}
                         {field('Q_k')}
@@ -13177,10 +12664,10 @@ export default function MainContent({
                                 </span>
                               </button>
                             </div>
-                            {centrifugalEtaJSelectOpen && (
+                            <AnchoredMenu open={centrifugalEtaJSelectOpen} anchorRef={centrifugalEtaJSelectRef}>
                               <div
                                 role="listbox"
-                                className={`absolute left-0 right-0 z-40 mt-1 max-h-72 overflow-y-auto rounded-lg border shadow-lg ${
+                                className={`rounded-lg border shadow-lg ${
                                   darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                                 }`}
                               >
@@ -13247,7 +12734,7 @@ export default function MainContent({
                                 {renderDescriptionWithMath(' $\\eta自定义')}
                               </button>
                               </div>
-                            )}
+                            </AnchoredMenu>
                           </div>
                           {etaJPreset === 'custom' && (
                             <div className="mt-3 min-w-0">
@@ -13323,7 +12810,7 @@ export default function MainContent({
                 {renderDescriptionWithMath(formula.description)}
               </p>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   1. 计算流量消能系数 <InlineMath math="K_{QL}" />
                 </div>
@@ -13341,7 +12828,7 @@ export default function MainContent({
                         {renderDescriptionWithMath(displayParamLabelFromApi(param.label || param.name, param.unit))}
                       </label>
                       {param.name === 'lambda_d' ? (
-                        <div className="relative">
+                        <div className="relative" ref={dissipationLambdaAnchorRef}>
                           <div className="flex items-center space-x-2">
                             <input
                               type="text"
@@ -13372,10 +12859,10 @@ export default function MainContent({
                               <span className={`text-sm shrink-0 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>{param.unit}</span>
                             )}
                           </div>
-                          {slurryDissipationLambdaSuggestOpen && slurryDissipationLambdaSuggestItems.length > 0 && (
+                          <AnchoredMenu open={slurryDissipationLambdaSuggestOpen && slurryDissipationLambdaSuggestItems.length > 0} anchorRef={dissipationLambdaAnchorRef}>
                             <div
                               role="listbox"
-                              className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                              className={`rounded-lg border shadow-lg ${
                                 darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                               }`}
                             >
@@ -13417,7 +12904,7 @@ export default function MainContent({
                                 </button>
                               ))}
                             </div>
-                          )}
+                          </AnchoredMenu>
                           {slurryDissipationLambdaSuggestItems.length === 0 && (
                             <p className={`text-xs mt-2 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                               暂无可用引用：请先在「浆体摩阻损失」步骤4完成一次达西摩阻系数计算。
@@ -13462,7 +12949,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'dissipation-1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {/* 与全站一致：浅蓝主结果区 + 白底「中间计算结果」（共用 renderIntermediateResultsBlock） */}
@@ -13522,7 +13009,7 @@ export default function MainContent({
                   )}
               </div>
 
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   2. 计算消能水头 <InlineMath math="\Delta h" />
                 </div>
@@ -13604,7 +13091,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'dissipation-2'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {/* 与步骤1相同版式：参数区 → 计算按钮 → 浅蓝主结果卡 → 白底中间计算结果 */}
@@ -13647,7 +13134,7 @@ export default function MainContent({
               </p>
 
               {/* 1. 孔径比 */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('1. 计算孔径比 $\\beta$')}
                 </div>
@@ -13699,7 +13186,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'orifice-1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['orifice_step1']?.success &&
@@ -13719,7 +13206,7 @@ export default function MainContent({
               </div>
 
               {/* 2. K_Qk */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('2. 计算孔板流量消能系数 $K_{Qk}$')}
                 </div>
@@ -13771,7 +13258,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'orifice-2'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {formulaResults['orifice_step2']?.success &&
@@ -13790,7 +13277,7 @@ export default function MainContent({
               </div>
 
               {/* 3. 消能水头 */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>
                   {renderDescriptionWithMath('3. 计算消能水头 $\\Delta h$')}
                 </div>
@@ -13882,7 +13369,7 @@ export default function MainContent({
               <p className={`text-sm leading-relaxed mb-6 ${darkMode ? 'text-gray-300' : 'text-gray-600'}`}>
                 {renderDescriptionWithMath('本节由浆体质量浓度与液、固相密度确定浆体密度 $\\rho_k$，作为沿程水力坡降计算的前置量。求得的 $\\rho_k$ 可输入同栏「浆体摩阻损失」分步流程或合并公式，用于后续核算。')}
               </p>
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>计算浆体密度</div>
                 <p className={`text-sm mb-3 ${darkMode ? 'text-gray-300' : 'text-gray-600'}`}>
                   {renderDescriptionWithMath('依据浆体质量浓度 $C_w$ 及固体密度 $\\rho_g$、液体密度 $\\rho_s$，按质量加权关系计算浆体密度 $\\rho_k$（kg/m³）。')}
@@ -13944,7 +13431,7 @@ export default function MainContent({
               </p>
 
               {/* 达西-魏斯巴赫公式：浆体摩阻损失 i_k */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>达西-魏斯巴赫公式（浆体摩阻损失）</div>
                 <p className={`text-sm mb-3 ${darkMode ? 'text-gray-300' : 'text-gray-600'}`}>
                   {renderDescriptionWithMath('在达西–魏斯巴赫框架下，采用浆体密度 $\\rho_k$ 估算似均质悬浮流单位管长水力坡降 $i_k$（mH₂O/m）；式中密度比 $\\rho_k/\\rho_s$ 用于反映固相对能量损失的影响，其中 $\\rho_s$ 为水密度。给定管长 $L$ 时，总沿程水头损失可取 $h_f = i_k \\cdot L$。适用于固相浓度中等、悬浮较均匀的管流；浓度很高或流态明显偏离假定时，应结合经验系数与试验或规范另行校核。')}
@@ -13970,7 +13457,7 @@ export default function MainContent({
                           : renderDescriptionWithMath(displayParamLabelFromApi(param.label || param.name, param.unit))}
                       </label>
                       {param.name === 'rho_k' ? (
-                        <div className="relative">
+                        <div className="relative" ref={frictionRhoKAnchorRef}>
                           <div className="flex items-center space-x-2">
                             <input
                               type="text"
@@ -13992,10 +13479,10 @@ export default function MainContent({
                               <span className={`text-sm shrink-0 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>{param.unit}</span>
                             )}
                           </div>
-                          {slurryFrictionRhoKSuggestOpen && slurryFrictionRhoKSuggestItems.length > 0 && (
+                          <AnchoredMenu open={slurryFrictionRhoKSuggestOpen && slurryFrictionRhoKSuggestItems.length > 0} anchorRef={frictionRhoKAnchorRef}>
                             <div
                               role="listbox"
-                              className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                              className={`rounded-lg border shadow-lg ${
                                 darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                               }`}
                             >
@@ -14037,10 +13524,10 @@ export default function MainContent({
                                 </button>
                               ))}
                             </div>
-                          )}
+                          </AnchoredMenu>
                         </div>
                       ) : param.name === 'lambda_coef' ? (
-                        <div className="relative">
+                        <div className="relative" ref={frictionLambdaAnchorRef}>
                           <div className="flex items-center space-x-2">
                             <input
                               type="text"
@@ -14062,10 +13549,10 @@ export default function MainContent({
                               <span className={`text-sm shrink-0 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>{param.unit}</span>
                             )}
                           </div>
-                          {slurryFrictionLambdaSuggestOpen && slurryFrictionLambdaSuggestItems.length > 0 && (
+                          <AnchoredMenu open={slurryFrictionLambdaSuggestOpen && slurryFrictionLambdaSuggestItems.length > 0} anchorRef={frictionLambdaAnchorRef}>
                             <div
                               role="listbox"
-                              className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                              className={`rounded-lg border shadow-lg ${
                                 darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                               }`}
                             >
@@ -14107,7 +13594,7 @@ export default function MainContent({
                                 </button>
                               ))}
                             </div>
-                          )}
+                          </AnchoredMenu>
                         </div>
                       ) : (
                         <div className="flex items-center space-x-2">
@@ -14156,7 +13643,7 @@ export default function MainContent({
               </p>
 
               {/* 1. 计算浆体体积流量：公式 → 本步参数 → 计算 → 结果 */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>1. 计算浆体体积流量</div>
                 <p className={`text-sm mb-3 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
                   {renderDescriptionWithMath(
@@ -14213,7 +13700,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'kronodze-1'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {renderPrimaryResultCallout({
@@ -14232,7 +13719,7 @@ export default function MainContent({
               </div>
 
               {/* 2. 计算临界管径：公式(按dp) → 本步参数 → 计算 → 结果 */}
-              <div className={`rounded-xl border-2 p-5 mb-5 ${darkMode ? 'bg-gray-600 border-gray-500' : 'bg-white border-gray-300'}`}>
+              <div className={`rounded-xl border p-5 mb-5 shadow-card ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
                 <div className={`text-lg font-semibold mb-2 ${darkMode ? 'text-gray-100' : 'text-gray-800'}`}>2. 计算临界管径</div>
                 <p className={`text-sm mb-3 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
                   {renderDescriptionWithMath('需先完成步骤1得到浆体体积流量 $Q_K$（$\\mathrm{m^3/h}$）。输入尾矿加权平均粒径 $d_p$（mm）和固体物料相对密度修正系数 $\\beta$，根据 $d_p$ 取值范围自动选用对应公式，由 $Q_K$ 反解得到临界管径 $D_L$（mm）。')}
@@ -14312,7 +13799,7 @@ export default function MainContent({
                     disabled={loading}
                     className={`px-6 py-2 rounded-lg font-medium ${darkMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'} disabled:opacity-50`}
                   >
-                    计算
+                    <CalcBusyLabel active={calcOwner === 'kronodze-2'} progress={calcProgress} idle="计算" />
                   </button>
                 </div>
                 {renderPrimaryResultCallout({
@@ -14502,7 +13989,7 @@ export default function MainContent({
                   }
                   if (param.name === 'Cv') {
                     return formula?.id === 'liu_dezhong'
-                      ? '点击输入框展开「体积浓度——辅助计算」'
+                      ? '可直接填写；需要换算时点右侧箭头'
                       : cvParameterPlaceholder()
                   }
                   if (formula?.id === 'liu_dezhong' && param.name === 'omega') {
@@ -14518,7 +14005,7 @@ export default function MainContent({
                   if (formula?.id === 'fei_xiangjun' && param.name === 'lambda_coef') {
                     return language === 'en'
                       ? 'Click the input to expand the「Darcy λ assist」'
-                      : '点击输入框展开「达西摩阻系数——辅助计算」'
+                      : '可直接填写；需要迭代时点右侧箭头'
                   }
                   if (isApiDecimalUnit(param.unit)) {
                     return decimalParameterPlaceholder(
@@ -14650,7 +14137,7 @@ export default function MainContent({
                         renderDescriptionWithMath={renderDescriptionWithMath}
                       />
                     ) : formula?.id === 'slurry_accel_energy' && param.name === 'L' ? (
-                      <div className="relative">
+                      <div className="relative" ref={accelLAnchorRef}>
                         <InputWithTrailingUnit
                           darkMode={darkMode}
                           value={displayValue}
@@ -14670,10 +14157,10 @@ export default function MainContent({
                             shouldShowParameterUnitSuffix(param.unit) ? param.unit ?? null : null
                           }
                         />
-                        {slurryAccelLSuggestOpen && slurryAccelAutoL != null && (
+                        <AnchoredMenu open={slurryAccelLSuggestOpen && slurryAccelAutoL != null} anchorRef={accelLAnchorRef}>
                           <div
                             role="listbox"
-                            className={`absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-lg border shadow-lg ${
+                            className={`rounded-lg border shadow-lg ${
                               darkMode ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-200'
                             }`}
                           >
@@ -14700,12 +14187,12 @@ export default function MainContent({
                               <div
                                 className={`text-xs mt-0.5 flex items-center gap-1 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}
                               >
-                                <span className="font-mono font-semibold">{fmtDissipation(slurryAccelAutoL)}</span>
+                                <span className="font-mono font-semibold">{slurryAccelAutoL != null ? fmtDissipation(slurryAccelAutoL) : ''}</span>
                                 <span>{param.unit || 'm'}</span>
                               </div>
                             </button>
                           </div>
-                        )}
+                        </AnchoredMenu>
                         {slurryAccelAutoL == null && (
                           <p className={`text-xs mt-1 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                             填写起点与终点后可自动计算管道长度。
@@ -14848,7 +14335,7 @@ export default function MainContent({
                 result?.success &&
                 result.result?.Vc !== undefined ? (
                   (() => {
-                    const animationType = result.animation_type || 'still-flow'
+                    const animationType: string = 'still-flow'
                     const statusText = criticalVelocityComparisonBadgeText(animationType, language)
                     const statusColor =
                       animationType === 'settle-30'
@@ -14894,8 +14381,8 @@ export default function MainContent({
                               </div>
                               <div className="text-xs leading-relaxed break-words">
                                 {language === 'en'
-                                  ? 'Flow-regime animation from the critical velocity result.'
-                                  : '根据临界流速计算结果展示当前流态动画。'}
+                                  ? 'Limit-deposit regime near the critical velocity: solids stay suspended across the section, denser toward the invert, with no permanent bed.'
+                                  : '示意临界流速附近的沉积极限流态：颗粒全断面悬浮、下部更密，没有永久沉积床。'}
                               </div>
                             </div>
                             <div className="flex-shrink-0" style={{ flex: '1', minWidth: '120px', maxWidth: '33.333%' }}>
@@ -15028,254 +14515,13 @@ export default function MainContent({
                           
                           {/* 右侧动画区域 - 占据1/3 */}
                           <div className="flex-shrink-0" style={{ flex: '1', minWidth: '120px', maxWidth: '33.333%' }}>
-                            <div className="flex flex-col items-center">
-                              {animationType === 'settle-30' ? (
-                                <>
-                                  <div className="w-full h-20 bg-red-50 rounded border-2 border-red-500 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体层（亮红色，静止） */}
-                                      <div className="absolute inset-0 bg-gradient-to-b from-red-400 via-red-500 to-red-600 z-0"></div>
-                                      {/* 底部沉积层 - 30%高度（棕色，带透明度） */}
-                                      <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500 z-10"
-                                           style={{ height: '30%', opacity: 0.7 }}></div>
-                                      {/* 底部堆积的颗粒（从0%开始堆积，像小山一样，到30%处较少，形成凹凸不平的海底层） */}
-                                      {[...Array(25)].map((_, i) => {
-                                        const size = 0.8 + (i % 3) * 0.4 // 更小的颗粒
-                                        // 使用更随机的分布算法
-                                        const seed1 = (i * 13 + 19) % 97
-                                        const seed2 = (i * 23 + 29) % 89
-                                        const seed3 = (i * 17 + 31) % 73
-                                        const startLeft = 3 + ((seed1 * seed2) % 94) // 随机分布在整个宽度
-                                        
-                                        // 从底部开始堆积，越往上颗粒越少
-                                        // 使用随机高度分布，大部分在底部，少部分在顶部
-                                        const heightSeed = (seed1 * seed2 * seed3) % 100
-                                        let particleBottom: number
-                                        if (heightSeed < 50) {
-                                          // 50%的颗粒在底部0-10%
-                                          particleBottom = (heightSeed / 50) * 10
-                                        } else if (heightSeed < 80) {
-                                          // 30%的颗粒在10-20%
-                                          particleBottom = 10 + ((heightSeed - 50) / 30) * 10
-                                        } else {
-                                          // 20%的颗粒在20-30%
-                                          particleBottom = 20 + ((heightSeed - 80) / 20) * 10
-                                        }
-                                        
-                                        return (
-                                          <div key={`settled-${i}`} 
-                                               className="absolute bg-amber-800 rounded-full z-20"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 bottom: `${particleBottom}%`
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('settle-30', language)}
-                                  </span>
-                                </>
-                              ) : animationType === 'settle-20' ? (
-                                <>
-                                  <div className="w-full h-20 bg-orange-50 rounded border-2 border-orange-400 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体层（由上往下流动） */}
-                                      <div className="absolute inset-0 bg-gradient-to-b from-orange-200 via-orange-300 to-orange-400"
-                                           style={{
-                                             animation: 'flow-vertical 3s linear infinite',
-                                             backgroundSize: '100% 200%'
-                                           }}></div>
-                                      {/* 底部沉积层 - 20%高度 */}
-                                      <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500"
-                                           style={{ height: '20%' }}></div>
-                                      {/* 颗粒大小不一，使用临界状态的颗粒样式，在管道内随机分布，有规模的从上到下沉降 */}
-                                      {[...Array(20)].map((_, i) => {
-                                        const size = 0.8 + (i % 4) * 0.3 // 更小的颗粒
-                                        // 使用更复杂的随机分布算法，增加随机性
-                                        const seed1 = (i * 17 + 23 + Math.floor(i / 3) * 7) % 97
-                                        const seed2 = (i * 31 + 41 + Math.floor(i / 5) * 11) % 89
-                                        const seed3 = (i * 13 + 19) % 73 // 额外的随机因子
-                                        const startLeft = 2 + ((seed1 * seed3) % 96) // 更随机的水平分布
-                                        const startTop = 2 + ((seed2 * seed3) % 93) // 更随机的垂直分布
-                                        const animationDuration = 3.5 // 统一的动画时长，让所有颗粒同时移动
-                                        return (
-                                          <div key={i} 
-                                               className="absolute bg-blue-800 rounded-full"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 top: `${startTop}%`,
-                                                 animation: `particle-settle-medium ${animationDuration}s ease-in-out infinite`,
-                                                 animationDelay: `${i * 0.05}s` // 很小的延迟，让颗粒几乎同时移动
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('settle-20', language)}
-                                  </span>
-                                </>
-                              ) : animationType === 'settle-10-flow' ? (
-                                <>
-                                  <div className="w-full h-20 bg-yellow-50 rounded border-2 border-yellow-400 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体层（由上往下流动） */}
-                                      <div className="absolute inset-0 bg-gradient-to-b from-yellow-200 via-yellow-300 to-yellow-200"
-                                           style={{
-                                             animation: 'flow-vertical 4s linear infinite',
-                                             backgroundSize: '100% 200%'
-                                           }}></div>
-                                      {/* 底部沉积层 - 10%高度 */}
-                                      <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-amber-700 via-amber-600 to-amber-500"
-                                           style={{ height: '10%' }}></div>
-                                      {/* 颗粒大小不一，使用临界状态的颗粒样式，在管道内随机分布，小幅从上到下沉降 */}
-                                      {[...Array(20)].map((_, i) => {
-                                        const size = 0.8 + (i % 4) * 0.3 // 更小的颗粒
-                                        // 使用更复杂的随机分布算法，增加随机性
-                                        const seed1 = (i * 17 + 23 + Math.floor(i / 3) * 7) % 97
-                                        const seed2 = (i * 31 + 41 + Math.floor(i / 5) * 11) % 89
-                                        const seed3 = (i * 13 + 19) % 73 // 额外的随机因子
-                                        const startLeft = 2 + ((seed1 * seed3) % 96) // 更随机的水平分布
-                                        const startTop = 2 + ((seed2 * seed3) % 93) // 更随机的垂直分布
-                                        const animationDuration = 4 // 统一的动画时长，让所有颗粒同时移动
-                                        return (
-                                          <div key={i} 
-                                               className="absolute bg-blue-800 rounded-full"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 top: `${startTop}%`,
-                                                 animation: `particle-settle-light ${animationDuration}s ease-in-out infinite`,
-                                                 animationDelay: `${i * 0.05}s` // 很小的延迟，让颗粒几乎同时移动
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('settle-10-flow', language)}
-                                  </span>
-                                </>
-                              ) : animationType === 'still-flow' ? (
-                                <>
-                                  <div className="w-full h-20 bg-blue-50 rounded border-2 border-blue-400 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体（静止） */}
-                                      <div className="absolute inset-0 bg-gradient-to-b from-blue-300 via-blue-400 to-blue-300"></div>
-                                      {/* 颗粒大小不一，非常静止流动（极小幅度向右移动，消失后复位） */}
-                                      {[...Array(20)].map((_, i) => {
-                                        const size = 0.8 + (i % 4) * 0.3 // 更小的颗粒
-                                        // 使用更复杂的随机分布算法，增加随机性
-                                        const seed1 = (i * 17 + 23 + Math.floor(i / 3) * 7) % 97
-                                        const seed2 = (i * 31 + 41 + Math.floor(i / 5) * 11) % 89
-                                        const seed3 = (i * 13 + 19) % 73 // 额外的随机因子
-                                        const startLeft = 2 + ((seed1 * seed3) % 96) // 更随机的水平分布
-                                        const startTop = 2 + ((seed2 * seed3) % 93) // 更随机的垂直分布
-                                        const animationDuration = 4 + (i % 5) * 0.4 // 更慢的动画时长（4-5.6秒）
-                                        return (
-                                          <div key={i} 
-                                               className="absolute bg-blue-800 rounded-full"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 top: `${startTop}%`,
-                                                 animation: `particle-flow-still ${animationDuration}s ease-in-out infinite`,
-                                                 animationDelay: `${i * 0.2}s`
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('still-flow', language)}
-                                  </span>
-                                </>
-                              ) : animationType === 'medium-flow' ? (
-                                <>
-                                  <div className="w-full h-20 bg-green-50 rounded border-2 border-green-400 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体（正常流动） */}
-                                      <div className="absolute inset-0 bg-gradient-to-r from-green-300 via-green-400 to-green-300"
-                                           style={{
-                                             animation: 'flow-horizontal 2s linear infinite',
-                                             backgroundSize: '200% 100%'
-                                           }}></div>
-                                      {/* 颗粒大小不一，正常流动（小幅度向右移动，消失后复位） */}
-                                      {[...Array(20)].map((_, i) => {
-                                        const size = 0.8 + (i % 4) * 0.3 // 更小的颗粒
-                                        // 使用更随机的分布算法
-                                        const seed1 = (i * 19 + 29) % 97
-                                        const seed2 = (i * 37 + 43) % 89
-                                        const startLeft = 3 + (seed1 * 0.94) % 94 // 随机分布在3%-97%之间
-                                        const startTop = 3 + (seed2 * 0.92) % 92 // 随机分布在3%-95%之间
-                                        const animationDuration = 2.5 + (i % 5) * 0.25 // 正常流动动画时长（2.5-3.5秒）
-                                        return (
-                                          <div key={i} 
-                                               className="absolute bg-green-800 rounded-full"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 top: `${startTop}%`,
-                                                 animation: `particle-flow-medium ${animationDuration}s ease-in-out infinite`,
-                                                 animationDelay: `${i * 0.12}s`
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('medium-flow', language)}
-                                  </span>
-                                </>
-                              ) : (
-                                <>
-                                  <div className="w-full h-20 bg-green-50 rounded border-2 border-green-400 relative overflow-hidden">
-                                    <div className="absolute inset-0">
-                                      {/* 液体（快速流动） */}
-                                      <div className="absolute inset-0 bg-gradient-to-r from-green-300 via-green-400 to-green-300"
-                                           style={{
-                                             animation: 'flow-horizontal 1.5s linear infinite',
-                                             backgroundSize: '200% 100%'
-                                           }}></div>
-                                      {/* 颗粒大小不一，快速流动（大幅度快速向右移动，消失后复位） */}
-                                      {[...Array(25)].map((_, i) => {
-                                        const size = 0.8 + (i % 4) * 0.3 // 更小的颗粒
-                                        // 使用更随机的分布算法
-                                        const seed1 = (i * 23 + 31) % 97
-                                        const seed2 = (i * 41 + 47) % 89
-                                        const startLeft = 3 + (seed1 * 0.94) % 94 // 随机分布在3%-97%之间
-                                        const startTop = 3 + (seed2 * 0.92) % 92 // 随机分布在3%-95%之间
-                                        const animationDuration = 2.0 + (i % 5) * 0.2 // 快速动画时长（2.0-2.8秒）
-                                        return (
-                                          <div key={i} 
-                                               className="absolute bg-green-800 rounded-full"
-                                               style={{
-                                                 width: `${size * 3}px`,
-                                                 height: `${size * 3}px`,
-                                                 left: `${startLeft}%`,
-                                                 top: `${startTop}%`,
-                                                 animation: `particle-flow-fast ${animationDuration}s ease-in-out infinite`,
-                                                 animationDelay: `${i * 0.08}s`
-                                               }}></div>
-                                        )
-                                      })}
-                                    </div>
-                                  </div>
-                                  <span className={`text-xs font-medium ${statusColor} mt-0.5`}>
-                                    {criticalVelocityAnimStatusLabel('fast-flow', language)}
-                                  </span>
-                                </>
-                              )}
-                            </div>
+                            <PipeRegimeAnimation
+                              animationType={animationType}
+                              size="small"
+                              darkMode={darkMode}
+                              label={criticalVelocityAnimStatusLabel(animationType, language)}
+                              labelClassName={statusColor}
+                            />
                           </div>
                         </div>
                       </div>
@@ -15394,39 +14640,13 @@ export default function MainContent({
         )}
 
         {/* 操作区：计算与导出（卡片式布局） */}
-        <div
-          className={`mt-2 rounded-2xl border shadow-md overflow-hidden ${
-            darkMode
-              ? 'border-gray-600 bg-gradient-to-b from-gray-800/80 to-gray-800/40'
-              : 'border-gray-200/90 bg-gradient-to-br from-white via-slate-50/80 to-blue-50/40'
-          }`}
-        >
-          <div
-            className={`px-4 sm:px-5 py-3.5 flex items-start sm:items-center gap-3 border-b ${
-              darkMode
-                ? 'border-gray-600/80 bg-gray-900/25'
-                : 'border-gray-100 bg-white/70 backdrop-blur-sm'
-            }`}
-          >
-            <div
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl shadow-inner ${
-                darkMode
-                  ? 'bg-gradient-to-br from-blue-600/40 to-indigo-700/30 text-blue-200 ring-1 ring-white/10'
-                  : 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-blue-500/25'
-              }`}
-              aria-hidden
-            >
-              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-              </svg>
+        <div className={mainPanelCardClassName}>
+          <div className="mb-4">
+            <div className={`text-sm sm:text-base font-semibold tracking-tight ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
+              计算与导出
             </div>
-            <div className="min-w-0 flex-1">
-              <div className={`text-sm sm:text-base font-semibold tracking-tight ${darkMode ? 'text-gray-100' : 'text-gray-900'}`}>
-                计算与导出
-              </div>
-              <div className={`text-xs sm:text-sm mt-0.5 leading-relaxed ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-                在取得有效计算结果后，可导出体例与表述符合行业技术文件习惯的结构化计算书，便于校核、存档与报审。
-              </div>
+            <div className={`text-xs sm:text-sm mt-0.5 leading-relaxed ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+              在取得有效计算结果后，可导出体例与表述符合行业技术文件习惯的结构化计算书，便于校核、存档与报审。
             </div>
           </div>
 
@@ -15582,7 +14802,7 @@ export default function MainContent({
                       return
                     }
                     if (isSlurryDissipationFormula) {
-                      void handleSlurryDissipationStepCalculate(2)
+                      void handleSlurryDissipationStepCalculate(2, 'footer')
                       return
                     }
                     if (formula?.id === 'centrifugal_pump_total_head') {
@@ -15625,14 +14845,8 @@ export default function MainContent({
                       : 'border-blue-200/80 bg-gradient-to-b from-blue-600 to-blue-700 text-white hover:from-blue-500 hover:to-blue-600 hover:shadow-md hover:shadow-blue-500/25'
                   }`}
                 >
-                  {loading ? (
-                    <>
-                      <svg className="w-4 h-4 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden>
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                      </svg>
-                      计算中…
-                    </>
+                  {calcOwner === 'footer' && calcProgress ? (
+                    <CalcBusyLabel active progress={calcProgress} idle="开始计算" />
                   ) : (
                     <>
                       <svg className="w-4 h-4 shrink-0 opacity-95" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden>

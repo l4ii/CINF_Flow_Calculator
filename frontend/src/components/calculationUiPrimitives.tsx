@@ -34,8 +34,12 @@ export function FormulaFrame({
   const pad = compact ? 'px-2 py-2' : 'px-4 py-4'
   return (
     <div
-      className={`overflow-x-auto rounded-lg border ${pad} ${
-        darkMode ? 'border-gray-500 bg-gray-700/35' : 'border-gray-200 bg-gray-50'
+      className={`overflow-x-auto rounded-lg ${pad} ${
+        compact
+          ? darkMode
+            ? 'border border-gray-500 bg-gray-700/35'
+            : 'border border-gray-200 bg-gray-50'
+          : 'formula-frame-glow'
       } ${compact ? '' : 'mb-4'} ${className}`}
     >
       {children}
@@ -83,7 +87,7 @@ export function InputWithTrailingUnit({
   readOnly,
   ...inputProps
 }: InputWithTrailingUnitProps) {
-  const borderCls = darkMode ? 'border-gray-500 bg-gray-700/80' : 'border-gray-300 bg-white'
+  const borderCls = darkMode ? 'border-gray-600 bg-gray-800' : 'border-gray-200 bg-white'
   const focusRing = darkMode ? 'focus-within:ring-blue-400/40' : 'focus-within:ring-blue-500'
 
   const inputCls = `min-w-0 flex-1 border-0 bg-transparent px-3 py-2 text-base focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-60 read-only:opacity-90 ${
@@ -94,7 +98,7 @@ export function InputWithTrailingUnit({
 
   return (
     <div
-      className={`flex min-h-[2.5rem] min-w-0 items-stretch overflow-hidden rounded-lg border transition-shadow ${borderCls} focus-within:ring-2 ${focusRing} focus-within:border-transparent ${className}`}
+      className={`flex min-h-10 min-w-0 items-stretch overflow-hidden rounded-lg border transition-shadow ${borderCls} focus-within:ring-2 ${focusRing} focus-within:border-transparent ${className}`}
     >
       <input
         type="text"

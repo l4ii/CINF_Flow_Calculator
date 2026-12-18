@@ -2,6 +2,7 @@ const { execSync, exec } = require('child_process')
 const path = require('path')
 const fs = require('fs')
 const os = require('os')
+const { venvNeedsRebuild, windowsVenvCommands } = require('./python-venv')
 
 const backendDir = path.join(__dirname, '..', 'backend')
 const projectRoot = path.join(__dirname, '..')
@@ -26,12 +27,63 @@ function pipEnvWithLlamaIndex() {
     PIP_EXTRA_INDEX_URL: LLAMA_CPP_EXTRA_INDEX,
   }
 }
+function probePlainPythonVersion() {
+  try {
+    const out = execSync('python -c "import sys; print(sys.version_info[0], sys.version_info[1])"', {
+      encoding: 'utf8',
+      cwd: projectRoot,
+      windowsHide: true,
+      shell: true,
+    })
+    const parts = String(out)
+      .trim()
+      .split(/\s+/)
+      .map((part) => Number(part))
+    if (parts.length >= 2 && parts.every((part) => Number.isInteger(part))) return parts.slice(0, 2)
+  } catch {
+    /* 没有可用的 python 命令 */
+  }
+  return null
+}
+
+function venvLaunches() {
+  try {
+    execSync(`"${venvPython}" -c "import sys"`, {
+      stdio: 'ignore',
+      cwd: projectRoot,
+      windowsHide: true,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function buildEnvIsUsable() {
+  const cfgPath = path.join(buildEnvDir, 'pyvenv.cfg')
+  let cfgText = ''
+  if (fs.existsSync(cfgPath)) {
+    try {
+      cfgText = fs.readFileSync(cfgPath, 'utf8')
+    } catch {
+      cfgText = ''
+    }
+  }
+  if (
+    venvNeedsRebuild({
+      venvPythonExists: fs.existsSync(venvPython),
+      cfgText,
+      baseExists: (candidate) => fs.existsSync(candidate),
+      platform: os.platform(),
+    })
+  ) {
+    return false
+  }
+  return venvLaunches()
+}
+
 function createVenvWindows() {
-  const cmds = [
-    `py -3.11 -m venv "${buildEnvDir}"`,
-    `py -3.10 -m venv "${buildEnvDir}"`,
-    `python -m venv "${buildEnvDir}"`,
-  ]
+  const cmds = windowsVenvCommands(buildEnvDir, { plainPythonVersion: probePlainPythonVersion() })
   let lastErr
   for (const cmd of cmds) {
     try {
@@ -46,14 +98,22 @@ function createVenvWindows() {
       lastErr = e
     }
   }
-  throw lastErr
+  const err = new Error(
+    '未找到可用于打包的 Python 3.10–3.12（numpy==1.26.2 不支持 3.13 及以上）。请安装 Python 3.11 后重试：winget install -e --id Python.Python.3.11'
+  )
+  err.cause = lastErr
+  throw err
 }
 
 function ensureBuildEnv() {
-  if (fs.existsSync(venvPython)) {
+  if (buildEnvIsUsable()) {
     return venvPython
   }
-  console.log('未检测到 build_env，正在创建专用虚拟环境（可避免 Anaconda pathlib 与 PyInstaller 冲突）...')
+  if (fs.existsSync(buildEnvDir)) {
+    console.log('检测到 build_env 不可用（基础解释器缺失或无法启动），正在删除并重建...')
+    fs.rmSync(buildEnvDir, { recursive: true, force: true })
+  }
+  console.log('未检测到可用的 build_env，正在创建专用虚拟环境（可避免 Anaconda pathlib 与 PyInstaller 冲突）...')
   try {
     if (os.platform() === 'win32') {
       createVenvWindows()
@@ -91,7 +151,7 @@ function ensureBuildEnv() {
   return venvPython
 }
 
-const pythonCmd = fs.existsSync(venvPython) ? venvPython : ensureBuildEnv()
+const pythonCmd = ensureBuildEnv()
 console.log('Python:', pythonCmd)
 console.log('工作目录:', backendDir)
 console.log('PyInstaller 模式:', PYINSTALLER_MODE)

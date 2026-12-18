@@ -4,8 +4,21 @@ export default {
     "./index.html",
     "./src/**/*.{js,ts,jsx,tsx}",
   ],
+  darkMode: 'class',
   theme: {
     extend: {
+      borderRadius: {
+        card: '12px',
+        control: '8px',
+      },
+      boxShadow: {
+        card: '0 1px 2px rgba(15, 23, 42, 0.06)',
+      },
+      colors: {
+        accent: {
+          DEFAULT: '#2563eb',
+        },
+      },
       // 拉丁字母与阿拉伯数字优先 KaTeX_Main（与公式 \\mathrm{} 同源字形）；CJK 缺字回退至系统栈
       fontFamily: {
         sans: [

@@ -131,169 +131,99 @@ code {
   color: inherit;
 }
 
-/* 水平流动动画：快慢由 animation-duration 控制 */
-@keyframes flow-horizontal {
+/* 辅助计算窗：上带公式横排，下带输入一行、结果在右 */
+.assist-sheet {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  gap: 0.75rem;
+}
+.assist-formula {
+  flex: 0 0 auto;
+}
+.assist-formula .katex-display {
+  margin: 0.2em 0;
+}
+.assist-formula .katex {
+  font-size: 0.92em;
+}
+.assist-work {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+.assist-fields {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+.assist-fields > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.assist-result {
+  display: flex;
+  width: 17.5rem;
+  flex: none;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.5rem;
+  align-self: stretch;
+}
+
+/* 公式框边沿的流动光，接近水面反光沿边走过 */
+.formula-frame-glow {
+  position: relative;
+  border: 1.5px solid transparent;
+  background:
+    linear-gradient(#f9fafb, #f9fafb) padding-box,
+    linear-gradient(115deg, #7dd3fc, #818cf8, #22d3ee, #c4b5fd, #38bdf8, #7dd3fc) border-box;
+  background-size: 100% 100%, 280% 100%;
+  animation: formula-border-wave 6s linear infinite;
+}
+.formula-frame-glow::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    100deg,
+    transparent 32%,
+    rgba(255, 255, 255, 0.55) 48%,
+    rgba(186, 230, 253, 0.35) 52%,
+    transparent 68%
+  );
+  background-size: 220% 100%;
+  animation: formula-sheen 4.8s ease-in-out infinite;
+  mix-blend-mode: soft-light;
+}
+.dark .formula-frame-glow {
+  background:
+    linear-gradient(rgba(55, 65, 81, 0.45), rgba(55, 65, 81, 0.45)) padding-box,
+    linear-gradient(115deg, #38bdf8, #818cf8, #22d3ee, #a78bfa, #38bdf8) border-box;
+  background-size: 100% 100%, 280% 100%;
+}
+@keyframes formula-border-wave {
   0% {
-    transform: translateX(-100%);
+    background-position: 0% 50%, 0% 50%;
   }
   100% {
-    transform: translateX(100%);
+    background-position: 0% 50%, 200% 50%;
+  }
+}
+@keyframes formula-sheen {
+  0% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -40% 50%;
   }
 }
 
-/* 垂直流动动画 - 由上往下 */
-@keyframes flow-vertical {
-  0% {
-    transform: translateY(-100%);
-  }
-  100% {
-    transform: translateY(100%);
-  }
-}
-
-/* 沉积层增长动画 */
-@keyframes sediment-grow {
-  0% {
-    height: 0%;
-  }
-  100% {
-    height: 100%;
-  }
-}
-
-/* 临界状态：颗粒轻微悬浮、缓慢向右漂移（与管流方向一致，无左向分量） */
-@keyframes particle-critical-drift {
-  0% {
-    transform: translate3d(0, 0, 0) scale(0.92);
-    opacity: 0.55;
-  }
-  45% {
-    transform: translate3d(var(--particle-drift-x, 10px), var(--particle-drift-y, 3px), 0) scale(1);
-    opacity: 0.95;
-  }
-  100% {
-    transform: translate3d(calc(var(--particle-drift-x, 10px) * 1.15), calc(var(--particle-drift-y, 3px) * 0.35), 0)
-      scale(0.94);
-    opacity: 0.62;
-  }
-}
-
-/* 流动状态：颗粒从不同入口进入，带垂向扰动横向穿过管道 */
-@keyframes particle-random-flow {
-  0% {
-    transform: translate3d(-22vw, 0, 0) scale(0.9);
-    opacity: 0;
-  }
-  10% {
-    opacity: 0.85;
-  }
-  45% {
-    transform: translate3d(45vw, var(--particle-drift-y, 0px), 0) scale(1);
-    opacity: 0.95;
-  }
-  90% {
-    opacity: 0.82;
-  }
-  100% {
-    transform: translate3d(118vw, calc(var(--particle-drift-y, 0px) * -0.45), 0) scale(0.92);
-    opacity: 0;
-  }
-}
-
-/* 沉降状态：颗粒带水平扰动下沉，底部逐渐积聚 */
-@keyframes particle-random-settle {
-  0% {
-    transform: translate3d(0, -8px, 0) rotate(0deg) scale(0.94);
-    opacity: 0;
-  }
-  12% {
-    opacity: 0.85;
-  }
-  55% {
-    transform: translate3d(var(--particle-drift-x, 8px), calc(var(--particle-fall-y, 52px) * 0.62), 0) rotate(120deg) scale(1);
-    opacity: 1;
-  }
-  100% {
-    transform: translate3d(calc(var(--particle-drift-x, 8px) * 1.45), var(--particle-fall-y, 72px), 0) rotate(220deg) scale(0.9);
-    opacity: 0.35;
-  }
-}
-
-/* 兼容结果卡片中旧动画名：统一映射到新的随机化运动曲线 */
-@keyframes particle-settle-light {
-  0% {
-    transform: translate3d(0, -6px, 0) rotate(0deg) scale(0.94);
-    opacity: 0.55;
-  }
-  45% {
-    transform: translate3d(10px, 14px, 0) rotate(80deg) scale(1);
-    opacity: 0.95;
-  }
-  100% {
-    transform: translate3d(18px, 30px, 0) rotate(160deg) scale(0.92);
-    opacity: 0.25;
-  }
-}
-
-@keyframes particle-settle-medium {
-  0% {
-    transform: translate3d(0, -8px, 0) rotate(0deg) scale(0.94);
-    opacity: 0.65;
-  }
-  55% {
-    transform: translate3d(12px, 34px, 0) rotate(120deg) scale(1);
-    opacity: 1;
-  }
-  100% {
-    transform: translate3d(20px, 58px, 0) rotate(220deg) scale(0.9);
-    opacity: 0.3;
-  }
-}
-
-@keyframes particle-flow-still {
-  0% {
-    transform: translate3d(0, 0, 0) scale(0.92);
-    opacity: 0.55;
-  }
-  100% {
-    transform: translate3d(22px, 4px, 0) scale(1);
-    opacity: 0.88;
-  }
-}
-
-@keyframes particle-flow-medium {
-  0% {
-    transform: translate3d(-18px, 0, 0) scale(0.9);
-    opacity: 0;
-  }
-  12% {
-    opacity: 0.85;
-  }
-  55% {
-    transform: translate3d(24px, 5px, 0) scale(1);
-    opacity: 0.95;
-  }
-  100% {
-    transform: translate3d(52px, -3px, 0) scale(0.92);
-    opacity: 0;
-  }
-}
-
-@keyframes particle-flow-fast {
-  0% {
-    transform: translate3d(-24px, 0, 0) scale(0.88);
-    opacity: 0;
-  }
-  10% {
-    opacity: 0.9;
-  }
-  55% {
-    transform: translate3d(42px, 7px, 0) scale(1);
-    opacity: 1;
-  }
-  100% {
-    transform: translate3d(86px, -5px, 0) scale(0.9);
-    opacity: 0;
-  }
-}
 

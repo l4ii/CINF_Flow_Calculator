@@ -84,6 +84,8 @@ export interface ScientificHlChartExtraCurve {
   curve: HlCurvePoint[]
   color: string
   legend: string
+  /** 地形剖面：曲线以下填充 */
+  fill?: boolean
 }
 
 export interface ScientificHlChartOptions {
@@ -235,7 +237,7 @@ export function downloadScientificHlChartPng(options: ScientificHlChartOptions):
   // 网格
   ctx.strokeStyle = gridColor
   ctx.lineWidth = 1
-  ctx.setLineDash([4, 4])
+  ctx.setLineDash(isHydraulic ? [] : [4, 4])
   for (const xt of xTicks) {
     const x = xScale(xt)
     ctx.beginPath()
@@ -300,6 +302,16 @@ export function downloadScientificHlChartPng(options: ScientificHlChartOptions):
     else ctx.lineTo(x, y)
   }
   ctx.stroke()
+  if (isHydraulic) {
+    const last = curveData[curveData.length - 1]
+    if (last) {
+      ctx.fillStyle = lineColor
+      ctx.font = CANVAS_FONT_SM
+      ctx.textAlign = 'right'
+      ctx.textBaseline = 'bottom'
+      ctx.fillText(legendText.length > 8 ? legendText.slice(0, 8) : legendText, xScale(last.L) - 4, yScale(last.H) - 4)
+    }
+  }
 
   if (secondCurve && secondCurve.length > 1) {
     ctx.strokeStyle = secondLineColor
@@ -314,11 +326,43 @@ export function downloadScientificHlChartPng(options: ScientificHlChartOptions):
       else ctx.lineTo(x, y)
     }
     ctx.stroke()
+    if (isHydraulic && secondLegendText) {
+      const last = secondCurve[secondCurve.length - 1]
+      ctx.fillStyle = secondLineColor
+      ctx.font = CANVAS_FONT_SM
+      ctx.textAlign = 'right'
+      ctx.textBaseline = 'top'
+      ctx.fillText(
+        secondLegendText.length > 8 ? secondLegendText.slice(0, 8) : secondLegendText,
+        xScale(last.L) - 4,
+        yScale(last.H) + 4,
+      )
+    }
   }
 
   if (extraHydraulicCurves?.length) {
     for (const ex of extraHydraulicCurves) {
       if (!ex.curve || ex.curve.length < 2) continue
+      if (ex.fill) {
+        ctx.beginPath()
+        for (let i = 0; i < ex.curve.length; i++) {
+          const p = ex.curve[i]
+          const x = xScale(p.L)
+          const y = yScale(p.H)
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        }
+        const first = ex.curve[0]
+        const last = ex.curve[ex.curve.length - 1]
+        ctx.lineTo(xScale(last.L), bottom)
+        ctx.lineTo(xScale(first.L), bottom)
+        ctx.closePath()
+        ctx.save()
+        ctx.globalAlpha = 0.16
+        ctx.fillStyle = ex.color
+        ctx.fill()
+        ctx.restore()
+      }
       ctx.strokeStyle = ex.color
       ctx.lineWidth = lineW
       ctx.setLineDash([])
@@ -331,6 +375,15 @@ export function downloadScientificHlChartPng(options: ScientificHlChartOptions):
         else ctx.lineTo(x, y)
       }
       ctx.stroke()
+      if (isHydraulic && ex.legend) {
+        const last = ex.curve[ex.curve.length - 1]
+        ctx.fillStyle = ex.color
+        ctx.font = CANVAS_FONT_SM
+        ctx.textAlign = 'right'
+        ctx.textBaseline = 'bottom'
+        const short = ex.legend.length > 8 ? ex.legend.slice(0, 8) : ex.legend
+        ctx.fillText(short, xScale(last.L) - 4, yScale(last.H) - 4)
+      }
     }
   }
 

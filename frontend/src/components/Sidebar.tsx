@@ -38,6 +38,7 @@ export default function Sidebar({
     () => ({
       zh: {
         appTitle: APP_TITLE_SIDEBAR_ZH,
+        appSubtitle: '',
         flowRegimeDiscrimination: '浆体管道流态判断公式',
         criticalVelocity: '临界流速计算',
         frictionLossParent: '摩阻损失计算',
@@ -127,12 +128,14 @@ export default function Sidebar({
   const dissipationOrifice = dissipationList.find((f) => f.id === 'slurry_dissipation_orifice') ?? null
 
   const btnCls = (active: boolean) =>
-    `w-full text-left px-2 py-1.5 rounded-lg text-sm transition-colors ${
+    `w-full text-left px-2.5 py-1.5 rounded-lg border-l-2 text-sm transition-colors ${
       active
-        ? 'bg-blue-600 text-white'
+        ? darkMode
+          ? 'border-blue-400 bg-blue-500/15 text-blue-100'
+          : 'border-blue-600 bg-blue-50 text-blue-800'
         : darkMode
-          ? 'text-gray-300 hover:bg-gray-800'
-          : 'text-gray-700 hover:bg-gray-100'
+          ? 'border-transparent text-gray-300 hover:bg-gray-800'
+          : 'border-transparent text-gray-700 hover:bg-gray-100'
     }`
 
   const clearFrictionList = formulas['清水摩阻损失'] ?? []
@@ -196,7 +199,7 @@ export default function Sidebar({
             return (
               <div key={String(groupKey)} className="mb-4">
                 <h2
-                  className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+                  className={`text-base font-semibold mb-2 tracking-normal ${
                     darkMode ? 'text-gray-300' : 'text-gray-700'
                   }`}
                 >
@@ -222,7 +225,7 @@ export default function Sidebar({
           return (
             <div key={String(groupKey)} className="mb-4">
               <h2
-                className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+                className={`text-base font-semibold mb-2 tracking-normal ${
                   darkMode ? 'text-gray-300' : 'text-gray-700'
                 }`}
               >
@@ -246,7 +249,7 @@ export default function Sidebar({
         {hasAnyFriction ? (
           <div className="mb-4">
             <h2
-              className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+              className={`text-base font-semibold mb-2 tracking-normal ${
                 darkMode ? 'text-gray-300' : 'text-gray-700'
               }`}
             >
@@ -278,7 +281,7 @@ export default function Sidebar({
         {pressureHeadList.length > 0 ? (
           <div className="mb-4">
             <h2
-              className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+              className={`text-base font-semibold mb-2 tracking-normal ${
                 darkMode ? 'text-gray-300' : 'text-gray-700'
               }`}
             >
@@ -300,7 +303,7 @@ export default function Sidebar({
 
         <div className="mb-4">
           <h2
-            className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+            className={`text-base font-semibold mb-2 tracking-normal ${
               darkMode ? 'text-gray-300' : 'text-gray-700'
             }`}
           >
@@ -375,7 +378,7 @@ export default function Sidebar({
 
       <div className={`flex-shrink-0 border-t p-3 ${darkMode ? 'border-gray-700' : 'border-gray-200'}`}>
         <h2
-          className={`text-base font-semibold mb-2 uppercase tracking-wide ${
+          className={`text-base font-semibold mb-2 tracking-normal ${
             darkMode ? 'text-gray-300' : 'text-gray-700'
           }`}
         >
@@ -421,7 +424,7 @@ export default function Sidebar({
         </div>
         <button
           onClick={() => onShowSettings()}
-          className={`w-full text-left px-2 py-1.5 rounded-lg text-base font-semibold uppercase tracking-wide transition-colors ${
+          className={`w-full text-left px-2 py-1.5 rounded-lg text-base font-semibold tracking-normal transition-colors ${
             currentView === 'settings'
               ? 'bg-blue-600 text-white'
               : darkMode
